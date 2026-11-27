@@ -19,12 +19,16 @@ lazily so importing this module on a non-Jetson host is harmless.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.util
+import gc
 import json
 import logging
 import math
+import os
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -229,6 +233,9 @@ class CudaRuntime:
     _MEMCPY_HOST_TO_DEVICE = 1
     _MEMCPY_DEVICE_TO_HOST = 2
     _STREAM_NON_BLOCKING = 1
+    _scratch_lock = threading.RLock()
+    _scratch_ptrs: dict[int, int] = {}
+    _scratch_sizes: dict[int, int] = {}
 
     def __init__(self, device_id: int = 0):
         self._device_id = int(device_id)
@@ -288,6 +295,30 @@ class CudaRuntime:
     @property
     def stream_handle(self) -> int:
         return int(self._stream.value or 0)
+
+    @property
+    def scratch_lock(self) -> threading.RLock:
+        return type(self)._scratch_lock
+
+    def ensure_scratch(self, required: int) -> int:
+        """Ensure a shared per-process scratch buffer on this device is >= required bytes."""
+        size = int(required)
+        cls = type(self)
+        if size <= 0:
+            return cls._scratch_ptrs.get(self._device_id, 0)
+        with cls._scratch_lock:
+            current_ptr = cls._scratch_ptrs.get(self._device_id, 0)
+            current_size = cls._scratch_sizes.get(self._device_id, 0)
+            if current_ptr and size <= current_size:
+                return current_ptr
+            if current_ptr:
+                self.free(current_ptr)
+                cls._scratch_ptrs[self._device_id] = 0
+                cls._scratch_sizes[self._device_id] = 0
+            pointer = self.malloc(size)
+            cls._scratch_ptrs[self._device_id] = pointer
+            cls._scratch_sizes[self._device_id] = size
+            return pointer
 
     def malloc(self, size: int) -> int:
         self._set_device()
@@ -374,6 +405,8 @@ class TensorRTEngine:
         self._device_capacity: dict[str, int] = {}
         self._active_profile = 0
         self._active_shape: tuple[int, ...] | None = None
+        self._uses_shared_scratch = False
+        self._scratch_bytes = 0
 
         self.metadata, serialized = read_engine_file(self.path)
         try:
@@ -383,8 +416,18 @@ class TensorRTEngine:
             # segfaults the process at a random later inference.
             self._logger = _make_logger(trt)
             self._runtime = trt.Runtime(self._logger)
+            try:
+                mcp_port = int(os.getenv("MCP_PORT", "15720") or "15720")
+            except (TypeError, ValueError):
+                mcp_port = 15720
+            time.sleep(min(15.0, max(0, (mcp_port - 15720) // 100) * 1.5))
             self._engine = self._runtime.deserialize_cuda_engine(serialized)
             del serialized
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
             if self._engine is None:
                 # Overwhelmingly this is a version mismatch: an engine plan is
                 # tied to the exact TensorRT that built it, and the reason it
@@ -401,7 +444,27 @@ class TensorRTEngine:
                     f"(see the preceding [TRT] [E] line for the version it "
                     f"expects)."
                 )
-            self._context = self._engine.create_execution_context()
+            create_no_mem = getattr(
+                self._engine, "create_execution_context_without_device_memory", None
+            )
+            if callable(create_no_mem):
+                self._context = create_no_mem()
+                if self._context is not None:
+                    self._uses_shared_scratch = True
+                    raw_size = getattr(self._engine, "device_memory_size_v2", None)
+                    if callable(raw_size):
+                        raw_size = raw_size()
+                    if raw_size is None:
+                        raw_size = getattr(self._engine, "device_memory_size", 0)
+                        if callable(raw_size):
+                            raw_size = raw_size()
+                    self._scratch_bytes = int(raw_size or 0)
+                    with self._cuda.scratch_lock:
+                        scratch_ptr = self._cuda.ensure_scratch(self._scratch_bytes)
+                        if scratch_ptr:
+                            self._context.device_memory = scratch_ptr
+            if self._context is None:
+                self._context = self._engine.create_execution_context()
             if self._context is None:
                 raise TensorRTError(f"failed to create TensorRT context: {self.path}")
 
@@ -553,11 +616,19 @@ class TensorRTEngine:
                 pointer = self._ensure_capacity(name, value.nbytes)
                 context.set_tensor_address(name, pointer)
                 cuda.copy_host_to_device(pointer, value)
-            if not context.execute_async_v3(cuda.stream_handle):
-                raise TensorRTError(f"TensorRT execute_async_v3 failed ({self.path})")
-            for name, output in zip(self.output_names, outputs):
-                cuda.copy_device_to_host(output, self._device_buffers[name])
-            cuda.synchronize()
+            scratch_guard = (
+                cuda.scratch_lock if self._uses_shared_scratch else contextlib.nullcontext()
+            )
+            with scratch_guard:
+                if self._uses_shared_scratch:
+                    scratch_ptr = cuda.ensure_scratch(self._scratch_bytes)
+                    if scratch_ptr:
+                        context.device_memory = scratch_ptr
+                if not context.execute_async_v3(cuda.stream_handle):
+                    raise TensorRTError(f"TensorRT execute_async_v3 failed ({self.path})")
+                for name, output in zip(self.output_names, outputs):
+                    cuda.copy_device_to_host(output, self._device_buffers[name])
+                cuda.synchronize()
             return outputs
 
     def _ensure_capacity(self, name: str, required: int) -> int:
