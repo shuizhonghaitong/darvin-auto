@@ -12,7 +12,7 @@ import tempfile
 import time
 import zipfile
 from urllib.error import URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, urlretrieve
 
 try:  # Linux only; the perception images are Linux, dev hosts may not be.
@@ -445,12 +445,13 @@ def _verify_pinned_file(path: str, metadata: dict) -> None:
 def _fetch_pinned_file(
     name: str, url: str, destination: str, metadata: dict, label: str = "",
     progress_cb=None, done_bytes: int = 0, total_bytes: int = 0,
+    timeout: float = 120, attempts: int = 3,
 ) -> None:
     """Download one URL to destination, verifying its pinned size and SHA256.
 
-    Retries three times with a short backoff, leaving no partial file behind:
-    a truncated download fails _verify_pinned_file, which is caught here, so a
-    flaky link costs a retry rather than a corrupt model.
+    Retries up to `attempts` times with a short backoff, leaving no partial
+    file behind: a truncated download fails _verify_pinned_file, which is
+    caught here, so a flaky link costs a retry rather than a corrupt model.
 
     `progress_cb(pct, mb_done, mb_total)` matches _progress_hook's contract so a
     caller can pass the same callback on either path. `done_bytes`/`total_bytes`
@@ -460,18 +461,21 @@ def _fetch_pinned_file(
     """
     label = label or os.path.basename(destination)
     total_bytes = total_bytes or int(metadata.get("size") or 0)
+    attempts = max(1, int(attempts))
+    timeout = max(1.0, float(timeout))
+    chunk_size = 64 * 1024 if timeout <= 15 else 1024 * 1024
     last_error = None
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         try:
             log.info(
                 f"[model_downloader] {name}: downloading {label} "
-                f"(attempt {attempt}/3)"
+                f"(attempt {attempt}/{attempts})"
             )
             fetched = 0
             last_pct = 0
-            with urlopen(url, timeout=120) as response, open(destination, "wb") as output:
+            with urlopen(url, timeout=timeout) as response, open(destination, "wb") as output:
                 while True:
-                    chunk = response.read(1024 * 1024)
+                    chunk = response.read(chunk_size)
                     if not chunk:
                         break
                     output.write(chunk)
@@ -498,7 +502,7 @@ def _fetch_pinned_file(
             last_error = error
             if os.path.exists(destination):
                 os.unlink(destination)
-            if attempt < 3:
+            if attempt < attempts:
                 time.sleep(3)
     raise RuntimeError(
         f"[model_downloader] {name}: failed to download {label}"
@@ -966,7 +970,8 @@ def ensure_speaker_model(model_dir: str, bundle: str = "campplus_zh_en",
 
 
 def ensure_verified_archive(name: str, model_dir: str, url: str, entry: dict,
-                            progress_cb=None, stage_cb=None) -> None:
+                            progress_cb=None, stage_cb=None,
+                            timeout: float = 120, attempts: int = 3) -> None:
     """Ensure a size/SHA256-pinned archive has been unpacked into model_dir.
 
     The bundle helper above fetches one URL per file, which is right for a
@@ -999,7 +1004,9 @@ def ensure_verified_archive(name: str, model_dir: str, url: str, entry: dict,
             with tempfile.TemporaryDirectory(prefix=f".{flat}-", dir=model_dir) as staging:
                 archive = os.path.join(staging, os.path.basename(url))
                 _fetch_pinned_file(name, url, archive, entry,
-                                   progress_cb=progress_cb)
+                                   progress_cb=progress_cb,
+                                   timeout=timeout,
+                                   attempts=attempts)
                 payload = os.path.join(staging, "payload")
                 os.makedirs(payload)
                 _notify_stage(name, stage_cb, "extract")
@@ -1220,6 +1227,15 @@ PIPER_TTS_ARCHIVES = {
 }
 
 
+def _is_github_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return (
+        host == "github.com"
+        or host.endswith(".github.com")
+        or host.endswith(".githubusercontent.com")
+    )
+
+
 def ensure_piper_tts_model(kind: str, model_dir: str, progress_cb=None,
                            stage_cb=None) -> str:
     """Ensure the Piper VITS voice for `kind` is installed; return its directory.
@@ -1227,6 +1243,11 @@ def ensure_piper_tts_model(kind: str, model_dir: str, progress_cb=None,
     Returns the voice's own directory (the archive's top-level name), not
     `model_dir`: the espeak-ng data dir and the tokens table sit inside it, and
     handing the caller the parent would force it to know the name.
+
+    GitHub release URLs use a fast connect/read timeout (default 5 s, 1 attempt)
+    instead of 3 x 120 s so an unreachable internal rack fails fast and lets
+    BoardMultiTTSAdapter mark the sub-engine errored and fall back cleanly to
+    Kokoro without stalling /ready or synthesis.
     """
     if kind not in PIPER_TTS_ARCHIVES:
         raise ValueError(
@@ -1236,11 +1257,38 @@ def ensure_piper_tts_model(kind: str, model_dir: str, progress_cb=None,
     entry = PIPER_TTS_ARCHIVES[kind]
     # The name carries the kind, so de and ru cannot share a marker even though
     # they are both ensure_verified_archive installs.
-    urls = [f"{PIPER_TTS_MODEL_BASE.rstrip('/')}/{entry['archive']}"]
-    if PIPER_TTS_MIRROR_BASE:
-        urls.append(f"{PIPER_TTS_MIRROR_BASE.rstrip('/')}/{entry['archive']}")
+    primary_url = f"{PIPER_TTS_MODEL_BASE.rstrip('/')}/{entry['archive']}" if PIPER_TTS_MODEL_BASE else ""
+    mirror_url = f"{PIPER_TTS_MIRROR_BASE.rstrip('/')}/{entry['archive']}" if PIPER_TTS_MIRROR_BASE else ""
+    urls: list[str] = []
+    # Prefer an explicit mirror over default github.com so internal racks do
+    # not even pay the fast GitHub timeout when a mirror is configured.
+    if mirror_url and (not primary_url or _is_github_url(primary_url)):
+        urls.append(mirror_url)
+        if primary_url and primary_url != mirror_url:
+            urls.append(primary_url)
+    else:
+        if primary_url:
+            urls.append(primary_url)
+        if mirror_url and mirror_url != primary_url:
+            urls.append(mirror_url)
+
+    skip_github = os.environ.get("PIPER_TTS_SKIP_GITHUB", "").strip().lower() in ("1", "true", "yes")
+    if skip_github:
+        urls = [u for u in urls if not _is_github_url(u)]
+
+    if not urls:
+        raise RuntimeError(
+            f"[model_downloader] piper-{kind}: no reachable source configured "
+            f"(PIPER_TTS_SKIP_GITHUB={skip_github!r})"
+        )
+
+    github_timeout = float(os.environ.get("PIPER_TTS_GITHUB_TIMEOUT_S", "5"))
+    default_timeout = float(os.environ.get("PIPER_TTS_TIMEOUT_S", "30"))
     last_error = None
     for url in urls:
+        is_gh = _is_github_url(url)
+        timeout = github_timeout if is_gh else default_timeout
+        attempts = 1 if is_gh else 2
         try:
             ensure_verified_archive(
                 f"piper-{kind}/{entry['archive']}",
@@ -1249,12 +1297,15 @@ def ensure_piper_tts_model(kind: str, model_dir: str, progress_cb=None,
                 entry,
                 progress_cb=progress_cb,
                 stage_cb=stage_cb,
+                timeout=timeout,
+                attempts=attempts,
             )
             last_error = None
             break
         except Exception as error:  # noqa: BLE001 - fall through to the next source
             last_error = error
-            log.warning(f"[model_downloader] piper-{kind}: source failed, "
+            log.warning(f"[model_downloader] piper-{kind}: source failed "
+                        f"(timeout={timeout}s, attempts={attempts}), "
                         f"trying next: {error}")
     if last_error is not None:
         raise last_error
