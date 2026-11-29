@@ -11,8 +11,11 @@ framework did not work.
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -30,6 +33,16 @@ from utils.resample import downsample_24k_to_16k
 from plugins.zh_text_norm import ZhTextNormalizer
 
 log = logging.getLogger(__name__)
+
+
+def _release_memory() -> None:
+    """Trigger Python GC and glibc malloc_trim(0) to return freed heap pages to OS."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 SAMPLE_RATE = 16000
 CHUNK_BYTES = 3200  # 100ms @ 16kHz 16-bit mono
@@ -1089,19 +1102,11 @@ class KokoroTTSAdapter(TTSAdapter):
                 "voice name is probably not one this espeak-ng-data provides"
             )
 
-        # Japanese is a board language, so pay its one-time frontend cost
-        # (the ~180 MB janome dictionary) here, behind the readiness gate,
-        # instead of on the first ja utterance. The KokoroDirect worker
-        # subprocess itself stays lazy: it holds a second CUDA context
-        # (~372 MB) and three resident instances must fit in Orin memory.
-        # A missing janome becomes a startup warning, not a failed case —
-        # _synthesize_japanese rebuilds the frontend on demand.
-        try:
-            self._ja()
-        except Exception:
-            log.warning("[tts] kokoro janome prewarm failed; the first "
-                        "Japanese utterance will retry the frontend build",
-                        exc_info=True)
+        # Keep Janome (~250-350 MB RSS) lazy until the first Japanese utterance
+        # arrives, rather than prewarming it in every container at boot. On
+        # 16 GB Orin NX with INSTANCE_COUNT=3, deferring Janome saves ~0.9 GB
+        # during concurrent startup while still loading cleanly on first `ja`.
+        _release_memory()
 
     @classmethod
     def _normalize_language(cls, value) -> str:
@@ -1827,31 +1832,47 @@ class BoardMultiTTSAdapter(TTSAdapter):
         )
         self._explicit_language = ""
         self._speed = speed
+        self._max_resident_subs = max(
+            1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "1") or "1")
+        )
         self._sub_state = {
-            kind: {"state": "building", "adapter": None, "error": None}
+            kind: {"state": "unloaded", "adapter": None, "error": None}
             for kind in self._SUB_MODELS
         }
+        self._sub_lru: list[str] = []
         self._sub_lock = threading.Condition()
-        # Sub-engine sessions are consumed under one lock: sherpa's
-        # OfflineTts is not thread-safe, and /tts/test is served from a
-        # ThreadingHTTPServer, so two pipelined cases could otherwise
-        # generate() into the same piper/mms session concurrently. Kokoro
-        # has its own _lock for exactly this reason (see its
-        # synthesize_stream); the sub-engines get the board's instead, so
-        # one lock serialises all three of them — they are all cpu and all
-        # short, so the cost is nothing but safety.
+        # Sub-engine sessions are loaded and consumed under one lock: sherpa's
+        # OfflineTts is not thread-safe, and holding _sub_synth_lock across
+        # _sub_for() + synthesize_stream() guarantees an LRU eviction can never
+        # tear down a sub-engine while another thread is synthesizing with it.
         self._sub_synth_lock = threading.Lock()
-        # One thread per sub-engine rather than one walking the list: the
-        # three fetches go to different hosts (COS for th, GitHub for de and
-        # ru) and the lock inside ensure_verified_archive already serialises
-        # multi-instance installs, so the wall clock is the slowest fetch,
-        # not their sum.
-        for kind, thread_name in (("th", "tts-board-th"), ("de", "tts-board-de"),
-                                  ("ru", "tts-board-ru")):
-            threading.Thread(target=self._load_sub, args=(kind,),
-                             name=thread_name, daemon=True).start()
+        # Sub-engines (th/de/ru) load lazily on first utterance with LRU eviction
+        # (default max 1 resident sub-engine per container) instead of spawning 3
+        # eager background downloads/sessions per container at boot. On a 16 GB
+        # Jetson Orin NX running INSTANCE_COUNT=3, this avoids 9 simultaneous
+        # download+session spikes during startup and bounds peak sub-engine RAM
+        # to <=1 active CPU session (~180-300 MB) per container.
         log.info("[tts] board-multi: kokoro main engine up; "
-                 "th/de/ru sub-engines loading in the background")
+                 "th/de/ru sub-engines configured for lazy LRU-%d loading",
+                 self._max_resident_subs)
+
+    def _evict_sub_locked(self, kind: str) -> bool:
+        """Drop a resident sub-engine. Caller holds _sub_lock and _sub_synth_lock."""
+        state = self._sub_state[kind]
+        adapter = state["adapter"]
+        if adapter is None:
+            return False
+        closer = getattr(adapter, "close", None)
+        if closer is not None:
+            try:
+                closer()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[tts] closing evicted board sub-engine %s failed: %s", kind, exc)
+        state.update(state="unloaded", adapter=None, error=None)
+        if kind in self._sub_lru:
+            self._sub_lru.remove(kind)
+        log.info("[tts] board sub-engine %s evicted (LRU-%d)", kind, self._max_resident_subs)
+        return True
 
     def _load_sub(self, kind: str) -> None:
         name, model_dir = self._SUB_MODELS[kind]
@@ -1862,17 +1883,22 @@ class BoardMultiTTSAdapter(TTSAdapter):
                 adapter = PiperVitsTTSAdapter(kind, model_dir, self._speed, "cpu")
         except Exception as exc:  # noqa: BLE001 - recorded, never propagated
             with self._sub_lock:
-                self._sub_state[kind].update(state="error", error=str(exc))
+                self._sub_state[kind].update(state="error", adapter=None, error=str(exc))
                 self._sub_lock.notify_all()
+            _release_memory()
             log.warning(
                 "[tts] board sub-engine %s (%s) failed to build; its language "
                 "falls back to the kokoro baseline per utterance: %s",
                 kind, name, exc)
             return
         with self._sub_lock:
-            self._sub_state[kind].update(state="ready", adapter=adapter)
+            self._sub_state[kind].update(state="ready", adapter=adapter, error=None)
+            if kind in self._sub_lru:
+                self._sub_lru.remove(kind)
+            self._sub_lru.append(kind)
             self._sub_lock.notify_all()
-        log.info("[tts] board sub-engine %s (%s) ready", kind, name)
+        _release_memory()
+        log.info("[tts] board sub-engine %s (%s) ready (resident=%s)", kind, name, self._sub_lru)
 
     # Characters German uses and no other board language does. The shared
     # stopword probe needs two distinct hits, so a short German sentence with
@@ -1913,20 +1939,34 @@ class BoardMultiTTSAdapter(TTSAdapter):
         return None
 
     def _sub_for(self, kind: str):
-        """The ready sub-engine for `kind`, or None: not ready, failed, or
-        still building past the wait — each of which is the kokoro baseline
-        for this utterance, and the caller says which in its log line."""
-        import time
-        deadline = time.monotonic() + self._SUB_WAIT_S
+        """Return the ready sub-engine for `kind` (loading lazily with LRU
+        eviction), or None if it failed to build."""
+        need_build = False
+        evicted = False
         with self._sub_lock:
-            while True:
-                state = self._sub_state[kind]
-                if state["state"] != "building":
-                    return state["adapter"]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._sub_lock.wait(remaining)
+            state = self._sub_state[kind]
+            if state["state"] == "ready" and state["adapter"] is not None:
+                if kind in self._sub_lru:
+                    self._sub_lru.remove(kind)
+                self._sub_lru.append(kind)
+                return state["adapter"]
+            if state["state"] == "error":
+                return None
+            if state["state"] == "unloaded":
+                while len(self._sub_lru) >= self._max_resident_subs:
+                    old_kind = self._sub_lru[0]
+                    if self._evict_sub_locked(old_kind):
+                        evicted = True
+                    else:
+                        self._sub_lru.pop(0)
+                state["state"] = "building"
+                need_build = True
+        if evicted:
+            _release_memory()
+        if need_build:
+            self._load_sub(kind)
+        with self._sub_lock:
+            return self._sub_state[kind]["adapter"]
 
     def synthesize(self, text: str) -> bytes:
         return b''.join(self.synthesize_stream(text))
@@ -1937,27 +1977,27 @@ class BoardMultiTTSAdapter(TTSAdapter):
             yield from self._kokoro.synthesize_stream(
                 self._sanitize_for_kokoro(text))
             return
-        adapter = self._sub_for(kind)
-        if adapter is None:
-            log.warning("[tts] board sub-engine %s not usable (%s); falling "
-                        "back to kokoro for this utterance", kind,
-                        self._sub_state[kind]["state"])
-            # The fallback reads the text by its own script, not by whatever
-            # explicit language a previous case left on the session: exp-zh
-            # before exp-ru would otherwise make the Russian fallback be read
-            # under the Chinese setting. Restore afterwards, because the
-            # sticky language is still in force for languages kokoro owns.
-            prev_explicit = self._kokoro._language_explicit
-            self._kokoro._language_explicit = False
-            try:
-                fallback = self._sanitize_for_kokoro(text)
-                if fallback:
-                    yield from self._kokoro.synthesize_stream(fallback)
-            finally:
-                self._kokoro._language_explicit = prev_explicit
-            return
         with self._sub_synth_lock:
-            yield from adapter.synthesize_stream(text)
+            adapter = self._sub_for(kind)
+            if adapter is not None:
+                yield from adapter.synthesize_stream(text)
+                return
+        log.warning("[tts] board sub-engine %s not usable (%s); falling "
+                    "back to kokoro for this utterance", kind,
+                    self._sub_state[kind]["state"])
+        # The fallback reads the text by its own script, not by whatever
+        # explicit language a previous case left on the session: exp-zh
+        # before exp-ru would otherwise make the Russian fallback be read
+        # under the Chinese setting. Restore afterwards, because the
+        # sticky language is still in force for languages kokoro owns.
+        prev_explicit = self._kokoro._language_explicit
+        self._kokoro._language_explicit = False
+        try:
+            fallback = self._sanitize_for_kokoro(text)
+            if fallback:
+                yield from self._kokoro.synthesize_stream(fallback)
+        finally:
+            self._kokoro._language_explicit = prev_explicit
 
     def set_language(self, language: str) -> None:
         """Sticky, mirroring kokoro-multi: the last explicit language wins
@@ -2887,9 +2927,9 @@ ENGINE_MODEL_DIRS = {
 # instead.
 ENGINE_DEVICE_DEFAULTS = {
     "kokoro-multi": "gpu",
-    # Same reason as kokoro-multi: the main engine is that fp32 graph, and
-    # the device field is about it. The sub-voices are cpu by construction.
-    "board-multi": "gpu",
+    # board-multi runs INSTANCE_COUNT=3 concurrently on 16 GB Jetson Orin NX:
+    # default to cpu (int8, ~0.5 GB/instance, 0 CUDA context) instead of gpu fp32.
+    "board-multi": "cpu",
 }
 # How long an `action=config` engine switch waits for the new engine before
 # answering `loading`. Sized so the bounded part of a build finishes inside it

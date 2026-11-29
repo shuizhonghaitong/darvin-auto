@@ -109,7 +109,7 @@ plugins:
     # is why they are not what this field takes.
     speaker_id: 0
     speed: 1.0
-    warmup: true
+    warmup: false  # KokoroTTSAdapter.__init__ already runs dry_run_text probe; avoid duplicate peak allocation
     max_chunk_tokens: 256
     # kokoro-multi only. Japanese does not go through sherpa — it drives the ONNX
     # graph directly with misaki phonemes — and that second session must live in its
@@ -138,7 +138,7 @@ plugins:
     # the documented-safe in-process CPU session (KokoroDirect, provider=cpu —
     # it never touches the shared CUDA provider bridge), chunked at
     # KOKORO_JA_CHUNK_TOKENS, same model, same audio, RTF ~0.5 (real time).
-    japanese_worker_device: gpu
+    japanese_worker_device: cpu
     # matcha-zh-en / mms-th / kokoro-multi only — vits2-zh-en runs on TensorRT and
     # ignores this. Matcha is fp32, so both devices load the same weights and only
     # the provider changes; gpu measured ~4.3x faster at num_threads=2.
@@ -148,7 +148,7 @@ plugins:
     # CUDA provider falls back per node on quantised ops), so it carries its own
     # default in ENGINE_DEVICE_DEFAULTS — gpu. An explicit `cpu` here would apply
     # to every engine and quietly override that.
-    device: gpu  # Darvin TTS board: the board-multi/kokoro fp32 main engine on the Orin GPU (measured RTF ~0.07 on JP6); board sub-voices are cpu by construction
+    device: cpu  # Darvin TTS board (JP5 16GB Orin NX, INSTANCE_COUNT=3): cpu int8 (~0.5GB/instance, 0 CUDA context) instead of gpu fp32 (~3GB/instance x 3 -> OOM exit 137)
     # Pronunciation language while no per-case value arrives. For board-multi
     # this is the session fallback for text the script probe cannot assign (and
     # the espeak voice for non-Chinese runs), one of en-us, en-gb, zh, ja, es,
