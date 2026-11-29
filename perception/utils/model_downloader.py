@@ -107,7 +107,8 @@ MODELS = {
 # ── whisper-base 8-language bundle (multi-source, size+SHA256 pinned) ─────────
 #
 # Fetched once at container start, before /ready may turn 200. Sources are
-# tried in order and a source is trusted only when *every* file verifies
+# tried in order (github release assets first - raw.githubusercontent caches 404s
+# aggressively for large binaries; the canonical split is the guaranteed fallback) and a source is trusted only when *every* file verifies
 # against its pinned size and SHA256, so a dead or tampered host falls through
 # instead of degrading. The compact primary bundle re-quantises the decoder's
 # final projection (a Gemm node the canonical export leaves fp32, which is why
@@ -120,6 +121,20 @@ WHISPER_BASE_8LANG_DOWNLOAD = "asr_whisper_base_8lang"
 
 # PINS are filled with the verified (size, sha256) of each source's files.
 WHISPER_BASE_8LANG_SOURCES = (
+    {
+        "name": "github-release-compact",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://github.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/releases/download/compact-int8-v1/base-encoder.int8.onnx",
+                                       "size": 29093879, "sha256": "4495e99b2b2e6b3952c96a91e45df2977a75b0cdded164763a182b2b871b8cc6"
+            },
+            "base-decoder.int8.onnx": {"url": "https://github.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/releases/download/compact-int8-v1/base-decoder.int8.onnx",
+                                       "size": 50982903, "sha256": "0baea8b135861041fb64447dded4452f460960b6a76a10226ef07988fba643a6"
+            },
+            "base-tokens.txt": {"url": "https://github.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/releases/download/compact-int8-v1/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"
+            },
+        },
+    },
     {
         "name": "github-compact",
         "files": {
