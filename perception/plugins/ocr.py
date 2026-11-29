@@ -197,7 +197,7 @@ def _adapter_signature(cfg: dict) -> tuple:
     return provider, _adapter_options(cfg)
 
 
-def _build_ocr_adapter(cfg: dict, on_status=None) -> RapidOCRAdapter:
+def _build_ocr_adapter(cfg: dict, on_status=None):
     """根据配置创建 OCR 适配器
 
     `on_status(text)` 接住下载进度，让卡片在取三个 TensorRT engine 期间显示
@@ -207,11 +207,16 @@ def _build_ocr_adapter(cfg: dict, on_status=None) -> RapidOCRAdapter:
     if provider != 'rapidocr':
         raise ValueError(f"unsupported OCR provider: {provider}")
     options = _adapter_options(cfg)
-    from utils.model_downloader import ensure_ocr_model
-    from utils.model_progress import fetch_status
-    progress_cb, _ = fetch_status(on_status, "ppocrv6")
-    ensure_ocr_model(options["model_dir"], progress_cb=progress_cb)
-    return RapidOCRAdapter(**options)
+
+    def _create_local_adapter() -> RapidOCRAdapter:
+        from utils.model_downloader import ensure_ocr_model
+        from utils.model_progress import fetch_status
+        progress_cb, _ = fetch_status(on_status, "ppocrv6")
+        ensure_ocr_model(options["model_dir"], progress_cb=progress_cb)
+        return RapidOCRAdapter(**options)
+
+    from plugins.ocr_shared import build_shared_ocr_adapter
+    return build_shared_ocr_adapter(options, _create_local_adapter)
 
 
 # ── ROS2 Node (订阅模式) ───────────────────────────────────────────────────────

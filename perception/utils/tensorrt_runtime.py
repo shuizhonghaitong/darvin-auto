@@ -416,11 +416,6 @@ class TensorRTEngine:
             # segfaults the process at a random later inference.
             self._logger = _make_logger(trt)
             self._runtime = trt.Runtime(self._logger)
-            try:
-                mcp_port = int(os.getenv("MCP_PORT", "15720") or "15720")
-            except (TypeError, ValueError):
-                mcp_port = 15720
-            time.sleep(min(15.0, max(0, (mcp_port - 15720) // 100) * 1.5))
             self._engine = self._runtime.deserialize_cuda_engine(serialized)
             del serialized
             gc.collect()

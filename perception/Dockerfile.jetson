@@ -695,6 +695,12 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 ENV CUDA_MODULE_LOADING=LAZY OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 MALLOC_ARENA_MAX=2
 
+# Pre-bake the PP-OCRv6 TensorRT bundle for this JetPack line so runtime
+# startup has zero network download latency and works fully offline.
+RUN cd /work && python3 -c "from utils.model_downloader import ensure_ocr_model; \
+ensure_ocr_model('/models/ocr/ppocrv6-small-trt', family='jp${JP_VERSION}')" \
+|| echo "[build] OCR model pre-bake skipped (will verify/fetch at runtime)"
+
 CMD ["/bin/bash", "-c", \
     "export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libgomp.so.1 && \
      source /opt/ros/humble/install/setup.bash && \
