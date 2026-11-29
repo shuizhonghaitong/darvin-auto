@@ -148,7 +148,7 @@ plugins:
     # CUDA provider falls back per node on quantised ops), so it carries its own
     # default in ENGINE_DEVICE_DEFAULTS — gpu. An explicit `cpu` here would apply
     # to every engine and quietly override that.
-    device: cpu  # Darvin TTS board (JP5 16GB Orin NX, INSTANCE_COUNT=3): cpu int8 (~0.5GB/instance, 0 CUDA context) instead of gpu fp32 (~3GB/instance x 3 -> OOM exit 137)
+    device: gpu  # Leader uses GPU fp32 (single shared broker); followers route via IPC
     # Pronunciation language while no per-case value arrives. For board-multi
     # this is the session fallback for text the script probe cannot assign (and
     # the espeak voice for non-Chinese runs), one of en-us, en-gb, zh, ja, es,

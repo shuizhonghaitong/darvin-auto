@@ -25,6 +25,7 @@ import fcntl
 import json
 import logging
 import os
+import select
 import socket
 import socketserver
 import struct
@@ -38,8 +39,8 @@ log = logging.getLogger(__name__)
 _HEADER_STRUCT = struct.Struct("!I")
 _MAX_HEADER_BYTES = 128 * 1024
 _MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
-_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v3"
-_MIN_GPU_MEM_MB = 4200
+_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v4"
+_MIN_GPU_MEM_MB = 3000
 
 
 def get_shared_dir() -> Path:
@@ -65,12 +66,29 @@ def select_leader_device(requested_device: str = "gpu") -> str:
     env_dev = os.environ.get("TTS_SHARED_DEVICE", "").strip().lower()
     if env_dev in ("cpu", "gpu"):
         requested_device = env_dev
-    if requested_device != "gpu":
-        return requested_device
     mem_mb = read_mem_available_mb()
+    if requested_device != "gpu":
+        log.info(
+            "[tts_shared] MemAvailable=%d MB; selected device=%s (requested=%s)",
+            mem_mb,
+            requested_device,
+            requested_device,
+        )
+        return requested_device
     if mem_mb == -1:
-        return "gpu" if env_dev == "gpu" else "cpu"
+        selected = "gpu" if env_dev == "gpu" else "cpu"
+        log.info(
+            "[tts_shared] MemAvailable=%d MB; selected device=%s",
+            mem_mb,
+            selected,
+        )
+        return selected
     if mem_mb >= _MIN_GPU_MEM_MB:
+        log.info(
+            "[tts_shared] MemAvailable=%d MB >= %d MB; selected device=gpu",
+            mem_mb,
+            _MIN_GPU_MEM_MB,
+        )
         return "gpu"
     log.warning(
         "[tts_shared] MemAvailable=%d MB < %d MB; falling back to cpu",
@@ -169,6 +187,7 @@ class SharedBoardMultiBroker:
                                 text=str(header.get("text", "")),
                                 explicit_language=header.get("explicit_language"),
                                 speed=float(header.get("speed", 1.0)),
+                                client_sock=self.request,
                             )
                             _send_packet(
                                 self.request,
@@ -195,30 +214,56 @@ class SharedBoardMultiBroker:
         self._thread.start()
         log.info("[tts_shared] leader broker listening on %s", self._sock_path)
 
+    @staticmethod
+    def _client_disconnected(client_sock: Optional[socket.socket]) -> bool:
+        if client_sock is None:
+            return False
+        try:
+            readable, _, _ = select.select([client_sock], [], [], 0)
+            if readable:
+                peek = client_sock.recv(1, socket.MSG_PEEK)
+                if peek == b"":
+                    return True
+        except OSError:
+            return True
+        return False
+
     def _handle_synthesize(
         self,
         text: str,
         explicit_language: Optional[str],
         speed: float,
+        abort_check: Optional[Callable[[], bool]] = None,
+        client_sock: Optional[socket.socket] = None,
     ) -> bytes:
         with self._synth_lock:
-            prev_lang = getattr(self._adapter, "_explicit_language", None)
+            if (abort_check is not None and abort_check()) or self._client_disconnected(client_sock):
+                return b""
+            prev_lang = getattr(self._adapter, "_explicit_language", "")
+            kokoro = getattr(self._adapter, "_kokoro", None)
+            prev_kokoro_explicit = getattr(kokoro, "_language_explicit", False) if kokoro is not None else False
             prev_speed = getattr(self._adapter, "_speed", 1.0)
             try:
-                if explicit_language is not None:
+                if explicit_language:
                     self._adapter.set_language(explicit_language)
+                elif hasattr(self._adapter, "reset_explicit_language"):
+                    self._adapter.reset_explicit_language()
                 elif hasattr(self._adapter, "_explicit_language"):
-                    self._adapter._explicit_language = None
+                    self._adapter._explicit_language = ""
                 if speed != prev_speed:
                     self._adapter.set_speed(speed)
                 chunks = list(self._adapter.synthesize_stream(text))
                 return b"".join(chunks)
             finally:
                 try:
-                    if prev_lang is not None:
+                    if prev_lang:
                         self._adapter.set_language(prev_lang)
+                    elif hasattr(self._adapter, "reset_explicit_language"):
+                        self._adapter.reset_explicit_language()
                     elif hasattr(self._adapter, "_explicit_language"):
-                        self._adapter._explicit_language = None
+                        self._adapter._explicit_language = ""
+                    if kokoro is not None:
+                        kokoro._language_explicit = prev_kokoro_explicit
                     if speed != prev_speed:
                         self._adapter.set_speed(prev_speed)
                 except Exception:
@@ -267,6 +312,8 @@ class SharedBoardMultiAdapter:
     dry_run_text = "ok"
     sample_rate = 16000
 
+    supports_abort_check = True
+
     def __init__(
         self,
         adapter_factory: Callable[[str], Any],
@@ -274,7 +321,7 @@ class SharedBoardMultiAdapter:
         language: Optional[str] = None,
         speed: float = 1.0,
         shared_dir: Optional[Path] = None,
-        connect_timeout_s: float = 60.0,
+        connect_timeout_s: float = 240.0,
         chunk_bytes: int = 3200,
     ) -> None:
         self._adapter_factory = adapter_factory
@@ -356,14 +403,21 @@ class SharedBoardMultiAdapter:
             if not probe_pcm:
                 raise RuntimeError("Shared TTS follower probe returned empty audio")
 
-    def _rpc_synthesize(self, text: str) -> bytes:
+    def _rpc_synthesize(
+        self,
+        text: str,
+        abort_check: Optional[Callable[[], bool]] = None,
+    ) -> bytes:
         last_exc: Optional[Exception] = None
         for attempt in range(3):
+            if abort_check is not None and abort_check():
+                return b""
             if self._broker is not None:
                 return self._broker._handle_synthesize(
                     text=text,
                     explicit_language=self._explicit_language,
                     speed=self._speed,
+                    abort_check=abort_check,
                 )
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -379,10 +433,23 @@ class SharedBoardMultiAdapter:
                             "payload_size": 0,
                         },
                     )
+                    deadline = time.monotonic() + 55.0
+                    while True:
+                        if abort_check is not None and abort_check():
+                            conn.close()
+                            return b""
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Shared TTS RPC response timed out after 55.0s")
+                        readable, _, _ = select.select([conn], [], [], min(0.25, remaining))
+                        if readable:
+                            break
                     hdr, payload = _recv_packet(conn)
                     if not hdr.get("ok"):
                         raise RuntimeError(hdr.get("error") or "shared TTS synthesize failed")
                     return payload
+            except (TimeoutError, socket.timeout):
+                raise
             except (ConnectionError, OSError, ValueError) as exc:
                 last_exc = exc
                 log.warning(
@@ -401,8 +468,12 @@ class SharedBoardMultiAdapter:
     def set_speed(self, speed: float) -> None:
         self._speed = float(speed)
 
-    def synthesize_stream(self, text: str) -> Iterator[bytes]:
-        pcm = self._rpc_synthesize(text)
+    def synthesize_stream(
+        self,
+        text: str,
+        abort_check: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[bytes]:
+        pcm = self._rpc_synthesize(text, abort_check=abort_check)
         for i in range(0, len(pcm), self._chunk_bytes):
             yield pcm[i : i + self._chunk_bytes]
 

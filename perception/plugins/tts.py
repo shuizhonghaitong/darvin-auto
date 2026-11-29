@@ -117,7 +117,11 @@ _LOW_LAT_QOS = QoSProfile(
 RAW_SYNTH_MAX_CHARS = 280
 
 
-def _bounded_segments(text: str, max_chars: Optional[int] = None) -> list:
+def _bounded_segments(
+    text: str,
+    max_chars: Optional[int] = None,
+    first_max_chars: Optional[int] = None,
+) -> list:
     """Split text into segments of at most max_chars for bounded-memory synthesis.
 
     Sentence punctuation (CJK 。！？； and Latin !? and newlines) is the
@@ -146,17 +150,31 @@ def _bounded_segments(text: str, max_chars: Optional[int] = None) -> list:
             current = ''
 
     for part in parts:
-        while len(part) > max_chars:
+        cap = (
+            first_max_chars
+            if (first_max_chars is not None and first_max_chars > 0 and not segments)
+            else max_chars
+        )
+        while len(part) > cap:
             _flush()
-            cut = part.rfind(' ', 1, max_chars)
-            if cut < max_chars // 2:
-                cut = max_chars
+            cap = (
+                first_max_chars
+                if (first_max_chars is not None and first_max_chars > 0 and not segments)
+                else max_chars
+            )
+            if len(part) <= cap:
+                break
+            cut = part.rfind(' ', 1, cap)
+            if cut < cap // 2:
+                cut = cap
             segments.append(part[:cut])
             part = part[cut:].lstrip()
+            cap = max_chars
         if not part:
             continue
-        if current and len(current) + len(part) > max_chars:
+        if current and len(current) + len(part) > cap:
             _flush()
+            cap = max_chars
         current += part
     _flush()
     return segments or [text]
@@ -495,7 +513,7 @@ class MatchaTTSAdapter(TTSAdapter):
                     data_dir=data_dir,
                     length_scale=1.0 / speed if speed else 1.0,
                 ),
-                num_threads=2,
+                num_threads=2 if provider == "cuda" else 4,
                 provider=provider,
             ),
             rule_fsts="",
@@ -609,7 +627,7 @@ class MmsThaiTTSAdapter(TTSAdapter):
                     data_dir="",
                     length_scale=1.0 / speed if speed else 1.0,
                 ),
-                num_threads=2,
+                num_threads=2 if provider == "cuda" else 4,
                 provider=provider,
             ),
             # No rule_fsts: sherpa-onnx has no Thai number/date FSTs. That work is
@@ -1029,7 +1047,7 @@ class KokoroTTSAdapter(TTSAdapter):
                     # voice name, not the configured label — see LANGUAGE_VOICES.
                     lang=self.LANGUAGE_VOICES[language],
                 ),
-                num_threads=2,
+                num_threads=2 if provider == "cuda" else 4,
                 provider=provider,
             ),
             rule_fsts="",
@@ -1483,6 +1501,9 @@ class KokoroTTSAdapter(TTSAdapter):
             # Build now, not on the first utterance: a missing janome should stop
             # the config call with a clear error, not a speak.
             self._ja()
+
+    def reset_explicit_language(self) -> None:
+        self._language_explicit = False
         log.info("[tts] kokoro language -> %s (espeak %s), voice -> %s (global %d)",
                  resolved, self._voice, self.voice_name, self._sid)
 
@@ -2009,6 +2030,10 @@ class BoardMultiTTSAdapter(TTSAdapter):
         if self._SUB_LABELS.get(language.strip().lower()) is None:
             self._kokoro.set_language(language)
 
+    def reset_explicit_language(self) -> None:
+        self._explicit_language = ""
+        self._kokoro.reset_explicit_language()
+
     def set_speed(self, speed: float) -> None:
         self._speed = speed
         self._kokoro.set_speed(speed)
@@ -2094,7 +2119,7 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
             return SharedBoardMultiAdapter(
                 adapter_factory=_make_board_adapter,
                 requested_device=device,
-                language=lang,
+                language=None,
                 speed=speed,
             )
         return _make_board_adapter(device)
@@ -2319,14 +2344,7 @@ class _TTSNode(Node):
                 # 分段：超过 280 字按标点切分，避免超长合成导致延迟或失败。分段是
                 # 合成的实现细节 —— pacing/prebuffer/EOF 都跨段延续，下游看到的
                 # 仍然是一句完整的话。
-                first_segs = self._split_text(text, max_chars=80)
-                if len(first_segs) > 1:
-                    rest_text = text[len(first_segs[0]):].lstrip()
-                    segments = [first_segs[0]] + (
-                        self._split_text(rest_text, max_chars=140) if rest_text else []
-                    )
-                else:
-                    segments = first_segs
+                segments = _bounded_segments(text, max_chars=180, first_max_chars=80)
                 if len(segments) > 1:
                     log.info(f"[tts] split {len(text)} chars into {len(segments)} segments")
 
@@ -2354,13 +2372,20 @@ class _TTSNode(Node):
 
                 def synthesize_into_queue() -> None:
                     pending = b''
+                    abort_cb = lambda: (
+                        self._stop_event.is_set()
+                        or self._interrupt_flag.is_set()
+                        or utterance_abort.is_set()
+                    )
                     try:
                         for seg in segments:
-                            if (self._stop_event.is_set()
-                                    or self._interrupt_flag.is_set()
-                                    or utterance_abort.is_set()):
+                            if abort_cb():
                                 return
-                            for raw_chunk in self._adapter.synthesize_stream(seg):
+                            if getattr(self._adapter, "supports_abort_check", False):
+                                stream = self._adapter.synthesize_stream(seg, abort_check=abort_cb)
+                            else:
+                                stream = self._adapter.synthesize_stream(seg)
+                            for raw_chunk in stream:
                                 pending += raw_chunk
                                 synth_state["total"] += len(raw_chunk)
                                 while len(pending) >= CHUNK_BYTES:
@@ -2955,9 +2980,7 @@ ENGINE_MODEL_DIRS = {
 # instead.
 ENGINE_DEVICE_DEFAULTS = {
     "kokoro-multi": "gpu",
-    # board-multi runs INSTANCE_COUNT=3 concurrently on 16 GB Jetson Orin NX:
-    # default to cpu (int8, ~0.5 GB/instance, 0 CUDA context) instead of gpu fp32.
-    "board-multi": "cpu",
+    "board-multi": "gpu",
 }
 # How long an `action=config` engine switch waits for the new engine before
 # answering `loading`. Sized so the bounded part of a build finishes inside it
