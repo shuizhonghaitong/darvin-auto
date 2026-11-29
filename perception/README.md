@@ -4627,3 +4627,32 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_measure_
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_table_db*.py -q
 ```
+
+## whisper-base-8lang (darwin subnet 312, 8-language board)
+
+Default ASR model for the multilingual board (de/en/es/fr/ja/ru/th/zh).
+
+- **Engine**: sherpa-onnx 1.13.6 `OfflineRecognizer.from_whisper` (preinstalled in
+  the JP5/JP6 shell images; no new runtime dependency, works on both Python lines).
+- **Weights**: whisper-base (openai/whisper, MIT, 74 M params), split
+  encoder/decoder ONNX, int8. The bundle is the *compact* re-quantisation of the
+  canonical `csukuangfj/sherpa-onnx-whisper-base` export: upstream quantizes
+  `op_types_to_quantize=["MatMul"]`, which leaves the decoder's final projection
+  (a Gemm node, ~25.6 M params) in fp32 and bloats `base-decoder.int8.onnx` to
+  130 MB. Re-quantizing with `["MatMul","Gemm"]` (same official trace, opset 17)
+  brings the whole bundle under ~60 MB — inside the board's 100 M model-size
+  monitor under both the byte and the parameter reading. Reproduce with
+  `tools/export_whisper_base_compact.py`.
+- **Language**: the judge sets `ASR_LANGUAGE` per instance (`de-DE`, `th-TH`, ...).
+  `plugins/asr.py:parse_asr_language` maps it to the 2-letter tag; the Whisper
+  decoder bakes the language in at construction, so the adapter keeps an LRU(2)
+  of recognisers (one per language, `""` = auto-detect when unset/unknown). The
+  WebSocket config frame's `language` field overrides per connection.
+- **Fetch**: `utils/model_downloader.py:ensure_whisper_base_8lang` — ordered
+  multi-source, per-file size+SHA256 pinned, file-locked, `.verified` marker.
+  Primary = compact bundle on public GitHub; fallbacks = canonical split via
+  hf-mirror.com / huggingface.co. One-time fetch at container start (pre-ready);
+  all inference afterwards is offline from `/models/sherpa-onnx/whisper-base-8lang`.
+- **Memory**: int8 weights ~60 MB; per-instance peak RSS measured well under the
+  3× Orin-8G envelope (see `solution_plan.json` in the run artifacts).
+

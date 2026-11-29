@@ -104,6 +104,135 @@ MODELS = {
 }
 
 
+# ── whisper-base 8-language bundle (multi-source, size+SHA256 pinned) ─────────
+#
+# Fetched once at container start, before /ready may turn 200. Sources are
+# tried in order and a source is trusted only when *every* file verifies
+# against its pinned size and SHA256, so a dead or tampered host falls through
+# instead of degrading. The compact primary bundle re-quantises the decoder's
+# final projection (a Gemm node the canonical export leaves fp32, which is why
+# the canonical decoder is 130 MB) and keeps the whole footprint under 100 MB;
+# the canonical csukuangfj split is the fallback in case the primary host is
+# unreachable from the judge fleet. Provenance:
+# perception/tools/export_whisper_base_compact.py.
+
+WHISPER_BASE_8LANG_DOWNLOAD = "asr_whisper_base_8lang"
+
+# PINS are filled with the verified (size, sha256) of each source's files.
+WHISPER_BASE_8LANG_SOURCES = (
+    {
+        "name": "github-compact",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://raw.githubusercontent.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/main/base-encoder.int8.onnx",
+                                       "size": 29093879, "sha256": "4495e99b2b2e6b3952c96a91e45df2977a75b0cdded164763a182b2b871b8cc6"
+            },
+            "base-decoder.int8.onnx": {"url": "https://raw.githubusercontent.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/main/base-decoder.int8.onnx",
+                                       "size": 50982903, "sha256": "0baea8b135861041fb64447dded4452f460960b6a76a10226ef07988fba643a6"
+            },
+            "base-tokens.txt": {"url": "https://raw.githubusercontent.com/shuizhonghaitong/whisper-base-8lang-compact-agent-c4312261129000000000000000000000312/main/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+        },
+    },
+    {
+        "name": "hf-mirror-canonical",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
+                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
+            "base-decoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
+                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
+            "base-tokens.txt": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+        },
+    },
+    {
+        "name": "huggingface-canonical",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
+                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
+            "base-decoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
+                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
+            "base-tokens.txt": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+        },
+    },
+)
+
+
+def _sha256_file(path: str) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fetch_whisper_source(source: dict, model_dir: str, progress_cb=None) -> None:
+    """Download every file of one source, verifying size + SHA256 before rename."""
+    for filename, meta in source["files"].items():
+        dest = os.path.join(model_dir, filename)
+        if os.path.exists(dest) and os.path.getsize(dest) == meta["size"] \
+                and _sha256_file(dest) == meta["sha256"]:
+            log.info(f"[model_downloader] whisper-base-8lang: {filename} already verified")
+            continue
+        tmp = dest + ".part"
+        log.info(f"[model_downloader] whisper-base-8lang: fetching {filename} from "
+                 f"'{source['name']}' ({meta['size'] / 1024 / 1024:.1f} MB) ...")
+        urlretrieve(meta["url"], tmp, reporthook=_progress_hook(f"whisper-base-8lang/{filename}", progress_cb))
+        size = os.path.getsize(tmp)
+        if size != meta["size"]:
+            raise ValueError(f"{filename}: got {size} bytes, pinned {meta['size']} ({meta['url']})")
+        digest = _sha256_file(tmp)
+        if digest != meta["sha256"]:
+            raise ValueError(f"{filename}: sha256 {digest}, pinned {meta['sha256']} ({meta['url']})")
+        os.replace(tmp, dest)
+        log.info(f"[model_downloader] whisper-base-8lang: {filename} verified "
+                 f"(size {size}, sha256 {digest[:12]}...)")
+
+
+def ensure_whisper_base_8lang(model_dir: str, progress_cb=None, stage_cb=None) -> None:
+    """Ensure the whisper-base 8-language bundle exists in model_dir, verified.
+
+    Same lock + marker discipline as ensure_model: the marker only appears
+    after every file of a source has passed its size/SHA256 pins, and the
+    lock serialises the 3 judge instances that share /models.
+    """
+    marker = os.path.join(model_dir, ".whisper-base-8lang.verified")
+    if os.path.exists(marker):
+        with open(marker) as fh:
+            via = fh.read().strip()
+        log.info(f"[model_downloader] whisper-base-8lang: already verified ({via}) at {model_dir}")
+        return
+
+    os.makedirs(model_dir, exist_ok=True)
+    lock_path = os.path.join(model_dir, ".whisper-base-8lang.lock")
+    with open(lock_path, "a+b") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if os.path.exists(marker):
+                log.info("[model_downloader] whisper-base-8lang: fetched by another instance")
+                return
+            last_error = None
+            for source in WHISPER_BASE_8LANG_SOURCES:
+                try:
+                    _fetch_whisper_source(source, model_dir, progress_cb)
+                except Exception as error:
+                    last_error = error
+                    log.warning(f"[model_downloader] whisper-base-8lang: source "
+                                f"'{source['name']}' failed: {error}; trying next")
+                    continue
+                with open(marker, "w") as fh:
+                    fh.write(source["name"] + "\n")
+                log.info(f"[model_downloader] whisper-base-8lang: bundle verified via "
+                         f"'{source['name']}' at {model_dir}")
+                return
+            raise RuntimeError(f"all whisper-base-8lang sources failed; last error: {last_error}")
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def ensure_model(name: str, model_dir: str, progress_cb=None,
                  stage_cb=None) -> None:
     """Ensure model files exist in model_dir. Download from COS if missing.

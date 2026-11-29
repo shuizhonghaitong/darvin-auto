@@ -85,12 +85,23 @@ def test_cpu_entries_are_never_fp16():
 
 
 def test_download_keys_resolve():
-    """A gpu entry must name a pinned bundle; a cpu entry a legacy archive."""
+    """A gpu entry must name a pinned bundle; a cpu entry a legacy archive or
+    the multi-source whisper table (whose per-file entries are pinned)."""
     for model, device, spec in _device_specs():
         key = spec["download"]
         if device == "gpu":
             assert key in model_downloader.SHERPA_GPU_BUNDLES, \
                 f"{model}/gpu download key {key!r} is not a SHERPA_GPU_BUNDLES entry"
+        elif key == model_downloader.WHISPER_BASE_8LANG_DOWNLOAD:
+            sources = model_downloader.WHISPER_BASE_8LANG_SOURCES
+            assert sources, "whisper-base-8lang sources table is empty"
+            for source in sources:
+                assert source["files"], f"whisper source {source['name']!r} has no files"
+                for filename, meta in source["files"].items():
+                    assert meta["url"].startswith(("http://", "https://")), \
+                        f"whisper {source['name']}/{filename} url {meta['url']!r} not http(s)"
+                    assert meta["size"] > 0 and len(meta["sha256"]) == 64, \
+                        f"whisper {source['name']}/{filename} pin incomplete"
         else:
             assert key in model_downloader.MODELS, \
                 f"{model}/cpu download key {key!r} is not a MODELS entry"

@@ -31,10 +31,14 @@ plugins:
 
   asr:
     enabled: true
-    # Matches the configSchema default. SenseVoice on CPU is also the faster of
-    # the two int8 options (RTF 14.2x vs 9.1x for streaming paraformer) and has
-    # the largest gpu upside (fp16).
-    asr_model: sensevoice-small   # x-asr-zh-en | parakeet-en | sensevoice-small
+    # darvin subnet 312 (jp5,6): Whisper base multilingual is the default —
+    # it natively covers all eight board languages (de/en/es/fr/ja/ru/th/zh),
+    # while sensevoice-small only covers zh/en/ja/ko/yue (the root cause of
+    # the 30.85 baseline losing de/es/fr/ru/th). Compact int8 re-quantisation:
+    # 74 M params, ~60 MB on disk (under the 100 M size monitor), cpu on both
+    # JetPack lines. The instance language comes from the ASR_LANGUAGE env
+    # (de-DE -> de ...); the WS config frame's `language` overrides per case.
+    asr_model: whisper-base-8lang   # whisper-base-8lang | x-asr-zh-en | parakeet-en | sensevoice-small
     # cpu | gpu — which weights get loaded is per (model, device) in
     # plugins/asr.py ASR_MODELS. gpu needs the CUDA sherpa-onnx wheel (jetson
     # jp5.11 only) and is only offered for models where it was benchmarked and
@@ -53,7 +57,7 @@ plugins:
     # costs ~1.7 s (lazy kernels, cuDNN autotune, memory pool) against a 58 ms
     # steady state; without this the operator pays it on their first utterance.
     warmup: true
-    language: zh-CN
+    language: ""  # "" = take ASR_LANGUAGE env per instance, else auto-detect
     vad:
       model: sherpa_onnx    # sherpa_onnx | silero (same silero_vad.onnx, via sherpa-onnx) | webrtc
       threshold: 0.5

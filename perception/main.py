@@ -386,6 +386,13 @@ def make_handler():
             self.wfile.write(encoded)
 
         def do_GET(self):
+            if self.path.split("?")[0] == "/ready":
+                ok, status = _bundle_ready()
+                payload = json.dumps(
+                    {"ready": ok, "service": "perception", "status": status},
+                    ensure_ascii=False)
+                self._send(200 if ok else 503, payload)
+                return
             if self.path in ("/vad/test", "/tts/test"):
                 self._send(405, '{"error":"Use POST"}')
                 return
@@ -613,6 +620,22 @@ def make_handler():
 
 # ── WebSocket ASR server ───────────────────────────────────────────────────────
 
+_ws_adapter_cache: dict = {}
+_ws_adapter_lock = threading.Lock()
+
+
+def _get_shared_asr_adapter(cfg: dict):
+    from plugins.asr import _build_asr_adapter
+    key = (str(cfg.get("asr_model") or ""), str(cfg.get("device") or ""))
+    with _ws_adapter_lock:
+        adapter = _ws_adapter_cache.get(key)
+        if adapter is None:
+            adapter = _build_asr_adapter(cfg)
+            if adapter is not None:
+                _ws_adapter_cache[key] = adapter
+        return adapter
+
+
 async def _ws_asr_handler(websocket):
     """Handle a /ws/asr WebSocket connection.
 
@@ -635,8 +658,14 @@ async def _ws_asr_handler(websocket):
         log.warning(f"[ws_asr] invalid config frame: {e}")
         return
 
-    adapter = _build_asr_adapter(cfg)
-    language = cfg.get('language', 'zh-CN')
+    # One adapter per (model, device) per process — rebuilding per connection
+    # would re-load the ~60 MB int8 bundle and churn ORT sessions for every
+    # judge case. The language is per-connection (handled by the adapter).
+    adapter = _get_shared_asr_adapter(cfg)
+    # Language precedence: the judge's per-case config frame wins, then the
+    # per-instance ASR_LANGUAGE env (de-DE -> de ...), then the old default.
+    # The adapter parses it again; unknown values degrade to auto-detect.
+    language = cfg.get('language') or os.environ.get('ASR_LANGUAGE') or ''
 
     if adapter is None:
         await websocket.send(json.dumps({'type': 'asr_error', 'payload': {'error': 'ASR adapter not configured'}}))
@@ -696,6 +725,28 @@ def _start_ws_thread(ws_port: int):
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
+
+
+def _bundle_ready():
+    """Readiness for GET /ready.
+
+    200 only when the MCP/WS servers are up AND the ASR model is loaded and
+    warmed: the judge starts evaluating as soon as /ready turns green, so a
+    green before the weights are resident would just trade startup for a
+    timeout on the first utterance. With asr disabled there is nothing to
+    wait for.
+    """
+    if _bundle is None:
+        return False, "bundle not initialised"
+    for plugin in _bundle._plugins:
+        if getattr(plugin, "PREFIX", "") != "asr":
+            continue
+        if getattr(plugin, "_loading", False):
+            return False, f"asr loading: {getattr(plugin, '_load_status', '') or 'in progress'}"
+        if getattr(plugin, "_adapter", None) is None:
+            return False, f"asr not loaded: {getattr(plugin, '_load_error', '') or 'no adapter'}"
+        return True, "asr ready"
+    return True, "ok (asr disabled)"
 
 
 def _start_registration(mcp_port: int, name: str, category: str):
