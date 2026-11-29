@@ -193,13 +193,28 @@ def _fetch_whisper_source(source: dict, model_dir: str, progress_cb=None) -> Non
         tmp = dest + ".part"
         log.info(f"[model_downloader] whisper-base-8lang: fetching {filename} from "
                  f"'{source['name']}' ({meta['size'] / 1024 / 1024:.1f} MB) ...")
-        urlretrieve(meta["url"], tmp, reporthook=_progress_hook(f"whisper-base-8lang/{filename}", progress_cb))
-        size = os.path.getsize(tmp)
-        if size != meta["size"]:
-            raise ValueError(f"{filename}: got {size} bytes, pinned {meta['size']} ({meta['url']})")
-        digest = _sha256_file(tmp)
-        if digest != meta["sha256"]:
-            raise ValueError(f"{filename}: sha256 {digest}, pinned {meta['sha256']} ({meta['url']})")
+        # Per-file retries: a transient 403/SSL blip on one small file must not
+        # discard an otherwise healthy source (all-or-nothing source failover
+        # would take the whole plugin down before /ready, i.e. a total loss).
+        last_error = None
+        for attempt in range(3):
+            try:
+                urlretrieve(meta["url"], tmp, reporthook=_progress_hook(f"whisper-base-8lang/{filename}", progress_cb))
+                size = os.path.getsize(tmp)
+                if size != meta["size"]:
+                    raise ValueError(f"{filename}: got {size} bytes, pinned {meta['size']} ({meta['url']})")
+                digest = _sha256_file(tmp)
+                if digest != meta["sha256"]:
+                    raise ValueError(f"{filename}: sha256 {digest}, pinned {meta['sha256']} ({meta['url']})")
+                break
+            except Exception as error:
+                last_error = error
+                if os.path.exists(tmp) and attempt < 2:
+                    log.warning(f"[model_downloader] whisper-base-8lang/{filename}: attempt "
+                                f"{attempt + 1} failed ({type(error).__name__}); retrying")
+                    time.sleep(2.0 * (attempt + 1))
+        else:
+            raise last_error
         os.replace(tmp, dest)
         log.info(f"[model_downloader] whisper-base-8lang: {filename} verified "
                  f"(size {size}, sha256 {digest[:12]}...)")
