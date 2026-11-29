@@ -790,7 +790,7 @@ def main():
     # Stagger multi-instance cold starts (e.g. MCP_PORT=15720/15820/15920 on
     # Jetson 16GB unified RAM) so model downloads, tar extraction, and ONNX
     # session init do not peak memory simultaneously across all 3 containers.
-    stagger_s = float(os.environ.get("STARTUP_STAGGER_S", "4.0") or 0.0)
+    stagger_s = float(os.environ.get("STARTUP_STAGGER_S", "0.5") or 0.0)
     instance_idx = max(0, min(4, (mcp_port - 15720) // 100))
     if stagger_s > 0.0 and instance_idx > 0:
         delay_s = instance_idx * stagger_s

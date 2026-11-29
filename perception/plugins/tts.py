@@ -2075,14 +2075,29 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
         # and the board's config.yaml is written for it. Sub-engine voices
         # are single-speaker CPU models with fixed directories, so they take
         # none of these.
-        return BoardMultiTTSAdapter(
-            model_dir, speaker_id, speed, device,
-            language=(cfg.get('tts_language') or cfg.get('language')
-                      or KokoroTTSAdapter.DEFAULT_LANGUAGE),
-            japanese_worker=bool(cfg.get('japanese_worker', True)),
-            japanese_worker_device=str(cfg.get('japanese_worker_device') or 'gpu'),
-            on_status=on_status,
-        )
+        lang = (cfg.get('tts_language') or cfg.get('language')
+                or KokoroTTSAdapter.DEFAULT_LANGUAGE)
+        jp_worker = bool(cfg.get('japanese_worker', True))
+        jp_worker_dev = str(cfg.get('japanese_worker_device') or 'gpu')
+
+        def _make_board_adapter(target_device: str) -> BoardMultiTTSAdapter:
+            return BoardMultiTTSAdapter(
+                model_dir, speaker_id, speed, target_device,
+                language=lang,
+                japanese_worker=jp_worker,
+                japanese_worker_device=jp_worker_dev,
+                on_status=on_status,
+            )
+
+        if os.environ.get("DARVIN_TTS_SHARED_DISABLE", "0") != "1":
+            from plugins.tts_shared import SharedBoardMultiAdapter
+            return SharedBoardMultiAdapter(
+                adapter_factory=_make_board_adapter,
+                requested_device=device,
+                language=lang,
+                speed=speed,
+            )
+        return _make_board_adapter(device)
     return MatchaTTSAdapter(model_dir, speaker_id, speed, device,
                             on_status=on_status)
 
@@ -2126,14 +2141,16 @@ class _TTSNode(Node):
             raise RuntimeError("TTS adapter not configured")
         # Dry-run: verify model can synthesize before declaring running. The probe
         # comes from the adapter, not a literal here — see TTSAdapter.dry_run_text.
-        probe = getattr(self._adapter, "dry_run_text", ".")
-        try:
-            test_chunks = list(self._adapter.synthesize_stream(probe))
-            if not test_chunks:
-                return {"state": "error",
-                        "message": f"TTS dry-run produced no audio for {probe!r}"}
-        except Exception as e:
-            return {"state": "error", "message": f"TTS dry-run failed: {e}"}
+        if not getattr(self._adapter, "_dry_run_verified", False):
+            probe = getattr(self._adapter, "dry_run_text", ".")
+            try:
+                test_chunks = list(self._adapter.synthesize_stream(probe))
+                if not test_chunks:
+                    return {"state": "error",
+                            "message": f"TTS dry-run produced no audio for {probe!r}"}
+                self._adapter._dry_run_verified = True
+            except Exception as e:
+                return {"state": "error", "message": f"TTS dry-run failed: {e}"}
         self._stop_event.clear()
         self._worker_thread = threading.Thread(target=self._worker, daemon=True)
         self._worker_thread.start()
@@ -2302,7 +2319,14 @@ class _TTSNode(Node):
                 # 分段：超过 280 字按标点切分，避免超长合成导致延迟或失败。分段是
                 # 合成的实现细节 —— pacing/prebuffer/EOF 都跨段延续，下游看到的
                 # 仍然是一句完整的话。
-                segments = self._split_text(text, max_chars=280)
+                first_segs = self._split_text(text, max_chars=80)
+                if len(first_segs) > 1:
+                    rest_text = text[len(first_segs[0]):].lstrip()
+                    segments = [first_segs[0]] + (
+                        self._split_text(rest_text, max_chars=140) if rest_text else []
+                    )
+                else:
+                    segments = first_segs
                 if len(segments) > 1:
                     log.info(f"[tts] split {len(text)} chars into {len(segments)} segments")
 
@@ -2332,6 +2356,10 @@ class _TTSNode(Node):
                     pending = b''
                     try:
                         for seg in segments:
+                            if (self._stop_event.is_set()
+                                    or self._interrupt_flag.is_set()
+                                    or utterance_abort.is_set()):
+                                return
                             for raw_chunk in self._adapter.synthesize_stream(seg):
                                 pending += raw_chunk
                                 synth_state["total"] += len(raw_chunk)
