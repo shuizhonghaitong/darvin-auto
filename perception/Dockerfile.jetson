@@ -369,8 +369,12 @@ RUN . /etc/jetpack.env; \
 # onnxruntime (CPUExecutionProvider only, threads pinned in code) with the
 # 6623-entry key list committed at perception/plugins/ppocrv4_keys.txt.
 # Build-time only; the runtime never touches the network for weights.
+# Locate the package dir WITHOUT importing it: its __init__ chain reaches
+# `from onnxruntime import ...` at top level, and onnxruntime only lands much
+# later (the face-plugin layer), so `import rapidocr_onnxruntime` here failed
+# the build with ModuleNotFoundError. find_spec resolves the path statically.
 RUN pip3 install --no-cache-dir --no-deps -i ${PYPI_MIRROR} rapidocr_onnxruntime==1.4.4 && \
-    ROC="$(python3 -c 'from pathlib import Path; import rapidocr_onnxruntime as r; print(Path(r.__file__).resolve().parent)')" && \
+    ROC="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("rapidocr_onnxruntime").origin).resolve().parent)')" && \
     mkdir -p /opt/ocr_onnx_models && \
     cp "${ROC}/models/ch_PP-OCRv4_det_infer.onnx" "${ROC}/models/ch_PP-OCRv4_rec_infer.onnx" "${ROC}/models/ch_ppocr_mobile_v2.0_cls_infer.onnx" /opt/ocr_onnx_models/ && \
     (pip3 uninstall -y rapidocr_onnxruntime >/dev/null 2>&1 || true) && \
