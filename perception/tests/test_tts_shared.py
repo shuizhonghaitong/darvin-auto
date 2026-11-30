@@ -165,9 +165,9 @@ class TestSharedBoardMultiAdapter(unittest.TestCase):
 
 
     def test_select_leader_device_memory_threshold(self) -> None:
-        with mock.patch("plugins.tts_shared.read_mem_available_mb", return_value=3000):
+        with mock.patch("plugins.tts_shared.read_mem_available_mb", return_value=3300):
             self.assertEqual(tts_shared.select_leader_device("gpu"), "gpu")
-        with mock.patch("plugins.tts_shared.read_mem_available_mb", return_value=2999):
+        with mock.patch("plugins.tts_shared.read_mem_available_mb", return_value=3299):
             self.assertEqual(tts_shared.select_leader_device("gpu"), "cpu")
 
     def test_language_none_no_crosstalk_and_reset_explicit_language(self) -> None:
@@ -430,6 +430,156 @@ class TestSharedBoardMultiAdapter(unittest.TestCase):
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
         self.assertEqual(results, [fake_sub, fake_sub])
+
+    def test_board_multi_lru1_no_prewarm_and_kokoro_streak_eviction(self) -> None:
+        import types
+
+        stubs = {}
+        for mod_name in ("rclpy", "rclpy.node", "rclpy.qos", "audio_msgs", "audio_msgs.msg", "std_msgs", "std_msgs.msg"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = types.ModuleType(mod_name)
+                if mod_name == "rclpy.node":
+                    stubs[mod_name].Node = object
+                elif mod_name == "rclpy.qos":
+                    stubs[mod_name].QoSProfile = lambda *a, **kw: None
+                    stubs[mod_name].ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1, BEST_EFFORT=2)
+                    stubs[mod_name].HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+                    stubs[mod_name].DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+                elif mod_name == "audio_msgs.msg":
+                    stubs[mod_name].AudioData = object
+                elif mod_name == "std_msgs.msg":
+                    stubs[mod_name].String = object
+
+        with mock.patch.dict(sys.modules, stubs):
+            from plugins.tts import BoardMultiTTSAdapter
+
+        class _FakeSub:
+            def __init__(self, kind: str) -> None:
+                self.kind = kind
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+            def synthesize_stream(self, text: str):
+                yield b"\x01\x02"
+
+        class _FakeKokoro:
+            def synthesize_stream(self, text: str):
+                yield b"\x03\x04"
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TTS_BOARD_MAX_RESIDENT_SUBS", None)
+            os.environ.pop("TTS_BOARD_PREWARM_SUBS", None)
+            max_subs = max(1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "1") or "1"))
+            self.assertEqual(max_subs, 1)
+
+        board = object.__new__(BoardMultiTTSAdapter)
+        board._kokoro = _FakeKokoro()
+        board._sanitize_for_kokoro = lambda t: t
+        board._explicit_language = ""
+        board._speed = 1.0
+        board._kokoro_streak = 0
+        board._max_resident_subs = 1
+        board._sub_state = {
+            k: {"state": "unloaded", "adapter": None, "error": None}
+            for k in BoardMultiTTSAdapter._SUB_MODELS
+        }
+        board._sub_lru = []
+        board._sub_lock = threading.Condition()
+        board._sub_synth_lock = threading.Lock()
+
+        created = {}
+
+        def _fake_load_sub(kind: str) -> None:
+            sub = _FakeSub(kind)
+            created[kind] = sub
+            with board._sub_lock:
+                board._sub_state[kind].update(state="ready", adapter=sub, error=None)
+                board._sub_lru.append(kind)
+                board._sub_lock.notify_all()
+
+        board._load_sub = _fake_load_sub
+
+        # Zero prewarmed sub-engines at init
+        self.assertEqual(board._sub_lru, [])
+
+        # Load 'de', then 'ru' -> LRU-1 evicts 'de' and calls .close()
+        board._route = lambda _t: "de"
+        list(board.synthesize_stream("Hallo"))
+        self.assertEqual(board._sub_lru, ["de"])
+        self.assertFalse(created["de"].closed)
+
+        board._route = lambda _t: "ru"
+        list(board.synthesize_stream("Привет"))
+        self.assertEqual(board._sub_lru, ["ru"])
+        self.assertTrue(created["de"].closed)
+        self.assertFalse(created["ru"].closed)
+
+        # 12 consecutive kokoro calls evict idle 'ru'
+        board._route = lambda _t: "kokoro"
+        for i in range(11):
+            list(board.synthesize_stream(f"hi {i}"))
+        self.assertEqual(board._sub_lru, ["ru"])
+        list(board.synthesize_stream("hi 11"))
+        self.assertEqual(board._sub_lru, [])
+        self.assertTrue(created["ru"].closed)
+
+    def test_piper_rebuild_drops_tts_before_alloc_and_triggers_at_28_calls(self) -> None:
+        import types
+
+        stubs = {}
+        for mod_name in ("rclpy", "rclpy.node", "rclpy.qos", "audio_msgs", "audio_msgs.msg", "std_msgs", "std_msgs.msg"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = types.ModuleType(mod_name)
+                if mod_name == "rclpy.node":
+                    stubs[mod_name].Node = object
+                elif mod_name == "rclpy.qos":
+                    stubs[mod_name].QoSProfile = lambda *a, **kw: None
+                    stubs[mod_name].ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1, BEST_EFFORT=2)
+                    stubs[mod_name].HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+                    stubs[mod_name].DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+                elif mod_name == "audio_msgs.msg":
+                    stubs[mod_name].AudioData = object
+                elif mod_name == "std_msgs.msg":
+                    stubs[mod_name].String = object
+
+        events = []
+
+        class _FakeOfflineTts:
+            def __init__(self, cfg) -> None:
+                events.append(("alloc", piper._tts))
+
+            def generate(self, chunk, sid=0, speed=1.0):
+                return types.SimpleNamespace(samples=[0.1, 0.2])
+
+        fake_sherpa = types.ModuleType("sherpa_onnx")
+        fake_sherpa.OfflineTts = _FakeOfflineTts
+        stubs["sherpa_onnx"] = fake_sherpa
+
+        with mock.patch.dict(sys.modules, stubs):
+            from plugins.tts import PiperVitsTTSAdapter
+
+            piper = object.__new__(PiperVitsTTSAdapter)
+            piper._kind = "de"
+            piper._speed = 1.0
+            piper._tts_config = object()
+            piper._tts = None
+            piper._tts = _FakeOfflineTts(piper._tts_config)
+            piper._rebuilds = 0
+            piper._gen_calls = 0
+
+            events.clear()
+            for _ in range(28):
+                list(piper.synthesize_stream("Hallo"))
+            self.assertEqual(piper._rebuilds, 0)
+            self.assertEqual(piper._gen_calls, 28)
+
+            # 29th call (when _gen_calls >= 28) triggers _rebuild()
+            list(piper.synthesize_stream("Hallo again"))
+            self.assertEqual(piper._rebuilds, 1)
+            self.assertEqual(piper._gen_calls, 1)
+            self.assertEqual(events, [("alloc", None)])
 
 
 if __name__ == "__main__":

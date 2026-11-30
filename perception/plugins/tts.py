@@ -627,7 +627,7 @@ class MmsThaiTTSAdapter(TTSAdapter):
                     data_dir="",
                     length_scale=1.0 / speed if speed else 1.0,
                 ),
-                num_threads=2 if provider == "cuda" else 4,
+                num_threads=2,
                 provider=provider,
             ),
             # No rule_fsts: sherpa-onnx has no Thai number/date FSTs. That work is
@@ -695,6 +695,12 @@ class MmsThaiTTSAdapter(TTSAdapter):
         # sherpa-onnx applies `speed` per generate() call (it overrides the
         # session's length_scale when speed != 1), so there is nothing to reload.
         self._speed = speed
+
+
+    def close(self) -> None:
+        self._tts = None
+        self._frontend = None
+        _release_memory()
 
 
 def _validate_thai_manifest(model_dir: str) -> None:
@@ -1296,6 +1302,9 @@ class KokoroTTSAdapter(TTSAdapter):
                 closer()
             except Exception as exc:                              # noqa: BLE001
                 log.warning("[tts] closing the kokoro worker failed: %s", exc)
+        self._tts = None
+        self._ja_frontend = None
+        _release_memory()
 
     def _detect_language(self, text: str):
         """Conservative script/stopword probe. Returns a board language
@@ -1654,6 +1663,7 @@ class PiperVitsTTSAdapter(TTSAdapter):
         )
         self._tts = sherpa_onnx.OfflineTts(self._tts_config)
         self._rebuilds = 0
+        self._gen_calls = 0
         if int(getattr(self._tts, "sample_rate", 0) or 0) != 22050:
             raise RuntimeError(
                 f"Piper {kind} voice is not 22050 Hz; the resampler is "
@@ -1674,6 +1684,10 @@ class PiperVitsTTSAdapter(TTSAdapter):
     def synthesize(self, text: str) -> bytes:
         return b''.join(self.synthesize_stream(text))
 
+    def close(self) -> None:
+        self._tts = None
+        _release_memory()
+
     def _rebuild(self):
         """Drop the session and build a fresh one from the same config.
 
@@ -1691,8 +1705,12 @@ class PiperVitsTTSAdapter(TTSAdapter):
         import sherpa_onnx
         log.warning("[tts] piper %s: rebuilding the ONNX session "
                     "(%d rebuilds so far)", self._kind, self._rebuilds)
+        self._tts = None
+        _release_memory()
         self._tts = sherpa_onnx.OfflineTts(self._tts_config)
+        self._gen_calls = 0
         self._rebuilds += 1
+        _release_memory()
 
     def synthesize_stream(self, text: str):
         import numpy as np
@@ -1703,7 +1721,10 @@ class PiperVitsTTSAdapter(TTSAdapter):
         # here, on sentence boundaries where they exist, and concatenate the
         # chunks' audio. The baseline kokoro path does the same at 280.
         for chunk in _bounded_segments(text, max_chars=self._MAX_CHARS):
+            if self._gen_calls >= 28:
+                self._rebuild()
             try:
+                self._gen_calls += 1
                 audio = self._tts.generate(chunk, sid=0, speed=self._speed)
             except Exception as first_error:
                 # One rebuild + one retry per chunk. If the fresh session
@@ -1853,8 +1874,9 @@ class BoardMultiTTSAdapter(TTSAdapter):
         )
         self._explicit_language = ""
         self._speed = speed
+        self._kokoro_streak = 0
         self._max_resident_subs = max(
-            1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "3") or "3")
+            1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "1") or "1")
         )
         self._sub_state = {
             kind: {"state": "unloaded", "adapter": None, "error": None}
@@ -1876,7 +1898,7 @@ class BoardMultiTTSAdapter(TTSAdapter):
         log.info("[tts] board-multi: kokoro main engine up; "
                  "th/de/ru sub-engines configured for lazy LRU-%d loading",
                  self._max_resident_subs)
-        if os.environ.get("TTS_BOARD_PREWARM_SUBS", "1") != "0":
+        if os.environ.get("TTS_BOARD_PREWARM_SUBS", "0") != "0":
             def _prewarm_subs() -> None:
                 try:
                     for k in ("de", "ru", "th"):
@@ -2014,17 +2036,22 @@ class BoardMultiTTSAdapter(TTSAdapter):
     def synthesize_stream(self, text: str):
         kind = self._route(text)
         if kind == "kokoro":
+            self._kokoro_streak += 1
+            if self._kokoro_streak >= 12 and self._sub_lru:
+                evicted = False
+                with self._sub_synth_lock:
+                    with self._sub_lock:
+                        for old_kind in list(self._sub_lru):
+                            if self._evict_sub_locked(old_kind):
+                                evicted = True
+                if evicted:
+                    _release_memory()
             yield from self._kokoro.synthesize_stream(
                 self._sanitize_for_kokoro(text))
             return
-        adapter = (
-            self._sub_for(kind)
-            if self._max_resident_subs >= len(self._SUB_MODELS)
-            else None
-        )
+        self._kokoro_streak = 0
         with self._sub_synth_lock:
-            if self._max_resident_subs < len(self._SUB_MODELS):
-                adapter = self._sub_for(kind)
+            adapter = self._sub_for(kind)
             if adapter is not None:
                 yield from adapter.synthesize_stream(text)
                 return

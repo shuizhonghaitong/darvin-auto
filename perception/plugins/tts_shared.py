@@ -39,8 +39,8 @@ log = logging.getLogger(__name__)
 _HEADER_STRUCT = struct.Struct("!I")
 _MAX_HEADER_BYTES = 128 * 1024
 _MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
-_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v5"
-_MIN_GPU_MEM_MB = 3000
+_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v6"
+_MIN_GPU_MEM_MB = 3300
 
 
 def get_shared_dir() -> Path:
@@ -149,7 +149,7 @@ class SharedBoardMultiBroker:
         adapter: Any,
         sock_path: Path,
         lock_fh: Any,
-        release_every: int = 8,
+        release_every: int = 3,
     ) -> None:
         self._adapter = adapter
         self._sock_path = Path(sock_path)
