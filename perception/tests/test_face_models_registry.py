@@ -150,6 +150,8 @@ def test_the_shipped_models_disagree_about_the_threshold():
     assert FACE_MODELS["scrfd25g_edgeface_s"]["match_threshold"] == 0.55
     assert FACE_MODELS["scrfd25g_w600k_r50"]["match_threshold"] == 0.32
     assert FACE_MODELS["scrfd25g_w600k_r50"]["flip_tta"] is True
+    assert FACE_MODELS["scrfd25g_w600k_r50"]["fallback_det"] == "det_10g.onnx"
+    assert FACE_MODELS["scrfd25g_w600k_r50"]["fallback_det_thresh"] == 0.35
 
 
 @pytest.mark.parametrize("model", MODEL_NAMES)

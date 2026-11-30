@@ -589,14 +589,15 @@ COPY perception/config.yaml /work/config.yaml
 COPY perception/deploy/    /deploy/
 COPY perception/tools/prefetch_face_models.py /work/tools/prefetch_face_models.py
 
-# ── Face model bake: SCRFD-2.5G + ArcFace-R50 (offline runtime) ────────────
-# The B-255 face stack ships SCRFD-2.5G-BNKPS detection plus InsightFace's
-# ArcFace-R50 (`w600k_r50.onnx` from buffalo_l) with horizontal-flip TTA. Both
-# pins live in utils/model_downloader.py: the detector is a single 3.3 MB file,
-# and the recogniser is fetched directly from domestic mirrors (hf-mirror.com,
-# then modelscope.cn) rather than the upstream GitHub release, which Orin
-# machine 6 cannot reach. Each source is tried in order and verified by size
-# and SHA256 before it is accepted.
+# ── Face model bake: SCRFD-2.5G/10G + ArcFace-R50 (offline runtime) ────────
+# The B-255 face stack ships SCRFD-2.5G-BNKPS detection on every frame, plus
+# SCRFD-10G (`det_10g.onnx`) as a strictly conditional recall pass when the
+# primary returns zero faces. InsightFace's ArcFace-R50 (`w600k_r50.onnx` from
+# buffalo_l) with horizontal-flip TTA does recognition. All pins live in
+# utils/model_downloader.py. The 10G and R50 files are fetched directly from
+# domestic mirrors (hf-mirror.com, then modelscope.cn) rather than the upstream
+# GitHub release, which Orin machine 6 cannot reach. Each source is tried in
+# order and verified by size and SHA256 before it is accepted.
 # The install root is /opt/phanthy-motus/face-models, deliberately outside
 # /models: deploy/service.yml bind-mounts a host directory over /models, which
 # would mask build-baked weights. Only the writable roster stays on /models.

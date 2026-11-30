@@ -979,6 +979,13 @@ FACE_BAKED_MODELS_ROOT = os.environ.get(
 )
 FACE_SCRFD25G_W600K_R50_FILES = {
     "scrfd_2.5g_bnkps.onnx": FACE_SCRFD25G_FILES["scrfd_2.5g_bnkps.onnx"],
+    # Conditional recall detector. It is loaded but not run when the 2.5G
+    # detector already found a face. Re-hosted by the same buffalo_l mirrors as
+    # the recogniser below; the existing COS detector base has no 10G file.
+    "det_10g.onnx": {
+        "size": 16923827,
+        "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    },
     # Directly re-downloaded from the mirrors below and hashed. 112x112 in,
     # 512-d out.
     "w600k_r50.onnx": {
@@ -1020,6 +1027,7 @@ def ensure_face_model(model_dir: str, bundle: str = "face",
         model_dir = require_models_subpath(model_dir, root=FACE_BAKED_MODELS_ROOT)
     if bundle == "scrfd25g_w600k_r50":
         det_name = "scrfd_2.5g_bnkps.onnx"
+        fallback_det_name = "det_10g.onnx"
         rec_name = FACE_BUFFALO_L_MEMBER
         paths = ensure_verified_bundle(
             bundle, model_dir, base, {det_name: files[det_name]},
@@ -1027,7 +1035,10 @@ def ensure_face_model(model_dir: str, bundle: str = "face",
         )
         paths.update(ensure_verified_bundle(
             bundle, model_dir, FACE_W600K_R50_SOURCES,
-            {rec_name: files[rec_name]},
+            {
+                fallback_det_name: files[fallback_det_name],
+                rec_name: files[rec_name],
+            },
             progress_cb=progress_cb, probe_sources=False,
         ))
         return paths

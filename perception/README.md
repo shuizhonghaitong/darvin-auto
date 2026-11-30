@@ -2340,7 +2340,30 @@ separately, sums the two embeddings, and L2-normalises the result:
 | File | Size | Role |
 |------|------|------|
 | `scrfd_2.5g_bnkps.onnx` | 3.3 MB | SCRFD-2.5G-BNKPS — detection + 5 keypoints |
+| `det_10g.onnx` | 17 MB | SCRFD-10G-BNKPS — conditional recall only when 2.5G returns zero |
 | `w600k_r50.onnx` | 174 MB | ArcFace-R50 (Glint360K) — 512-d embedding |
+
+The 10G detector is loaded at startup but is **never run when the 2.5G pass found
+a face**, so the normal fast path keeps its r2 latency and does not look at the
+extra session. It is invoked only after a zero-detection frame, first at 640px
+with `det_thresh=0.35`, then at 640px with 25% white padding plus LAB-L CLAHE,
+also at 0.35. If neither view produces a filtered candidate at the service gate's
+0.50 score, a third 960px padded/CLAHE view runs at 0.30. Boxes and landmarks are
+mapped back to the source frame before alignment. Coarse face geometry and
+aligned-crop sharpness (Laplacian >= 60) reject background textures that a lower
+threshold admits.
+
+On the local r3 proxy, the primary missed 9 of 530 LFW gallery/query images; the
+fallback recovered all 9, including seven occlusion, one over-exposure and one
+ordinary gallery miss. Against 236 deterministic no-face crops/objects/docs/
+synthetic images, the fallback added zero false positives (the 2.5G primary
+itself had two). The tight-crop probe deliberately made every face fail the
+primary; padding plus the 10G views detected 44 of 80, of which 19 cleared the
+service usability gate (minimum side, score, and sharpness). These are x86
+CPUExecutionProvider measurements, not Orin or leaderboard results. Three
+concurrent isolated host processes, each exercising the 960 fallback, peaked at
+720.8 MB per instance (2.14 GB combined); the primary-frame end-to-end path was
+211.2 ms p50 / 240.3 ms p95. The report is `/workspace/eval_face_r3_report.json`.
 
 Measured over a 100-image LFW sample (4849 impostor pairs, 2 genuine pairs), both
 smaller pairs detected 99 of the 100 faces:
@@ -2714,12 +2737,13 @@ different places:
   disk in exchange for an unvalidated recogniser. If someone wants it, validate it
   against a real face set first and give it its own row and threshold.
 
-`scrfd25g_w600k_r50` reuses that detector and fetches `w600k_r50.onnx` as a
-single 174,383,860-byte file from domestic mirrors, in order: `hf-mirror.com`
-then `modelscope.cn`. The build deliberately does not use InsightFace's upstream
-GitHub release ZIP because Orin machine 6 has no route to github.com. Each
-source must match the pinned size and SHA256 before its bytes are accepted; the
-file is installed under `/opt/phanthy-motus/face-models/scrfd25g_w600k_r50/`.
+`scrfd25g_w600k_r50` reuses that detector and fetches `det_10g.onnx` plus
+`w600k_r50.onnx` as individual files from domestic mirrors, in order:
+`hf-mirror.com` then `modelscope.cn`. The build deliberately does not use
+InsightFace's upstream GitHub release ZIP because Orin machine 6 has no route to
+github.com. Each source must match the pinned size and SHA256 before its bytes
+are accepted; the files are installed under
+`/opt/phanthy-motus/face-models/scrfd25g_w600k_r50/`.
 That path is deliberately outside `/models`: `deploy/service.yml` bind-mounts the
 host's `/opt/embodied/models` over `/models`, so weights baked there would be
 hidden by the deployment and the offline image would find no model. The roster

@@ -6,13 +6,15 @@ Run at **image build time**, not on a robot:
 
     cd /work && python3 tools/prefetch_face_models.py
 
-The B-255 face deployment ships SCRFD-2.5G-BNKPS for detection and
-InsightFace's ArcFace-R50 (`w600k_r50.onnx`, from buffalo_l) for recognition,
-with horizontal-flip TTA. The recogniser is fetched as a single file from
-domestic mirrors (hf-mirror.com first, then modelscope.cn), not from the
-upstream release ZIP. This is deliberate: Orin machine 6 cannot reach
-github.com, and the build must not fail there. Every mirror is checked against
-the same pinned size and SHA256 before its bytes are installed.
+The B-255 face deployment ships SCRFD-2.5G-BNKPS for every frame, a
+conditionally-invoked SCRFD-10G recall detector (`det_10g.onnx`) for frames
+where the primary detects nothing, and InsightFace's ArcFace-R50
+(`w600k_r50.onnx`, from buffalo_l) for recognition with horizontal-flip TTA.
+The 10G and R50 weights are fetched from domestic mirrors (hf-mirror.com first,
+then modelscope.cn), not from the upstream release ZIP. This is deliberate:
+Orin machine 6 cannot reach github.com, and the build must not fail there.
+Every mirror is checked against the same pinned size and SHA256 before its
+bytes are installed.
 
 Everything is pinned in `utils/model_downloader.py`; this script is deliberately
 just the orchestration plus a final independent verification and cleanup. The

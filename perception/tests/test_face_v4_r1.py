@@ -248,7 +248,7 @@ def test_selected_bundle_wires_detector_and_recogniser_together(
             "files": files, "progress_cb": progress_cb,
             "probe_sources": probe_sources,
         })
-        return {next(iter(files)): str(tmp_path / next(iter(files)))}
+        return {filename: str(tmp_path / filename) for filename in files}
 
     monkeypatch.setattr(md, "ensure_verified_bundle", fake_bundle)
 
@@ -268,12 +268,16 @@ def test_selected_bundle_wires_detector_and_recogniser_together(
     assert detector["probe_sources"] is False
     assert recogniser["base"] == md.FACE_W600K_R50_SOURCES
     assert recogniser["files"] == {
+        "det_10g.onnx":
+            md.FACE_SCRFD25G_W600K_R50_FILES["det_10g.onnx"],
         "w600k_r50.onnx":
             md.FACE_SCRFD25G_W600K_R50_FILES["w600k_r50.onnx"],
     }
     assert recogniser["progress_cb"] is progress
     assert recogniser["probe_sources"] is False
-    assert set(paths) == {"scrfd_2.5g_bnkps.onnx", "w600k_r50.onnx"}
+    assert set(paths) == {
+        "scrfd_2.5g_bnkps.onnx", "det_10g.onnx", "w600k_r50.onnx",
+    }
 
 
 def test_face_prefetch_sources_have_no_github_dependency():
@@ -286,6 +290,18 @@ def test_face_prefetch_sources_have_no_github_dependency():
     assert any("hf-mirror.com" in source for source in detector_sources)
     assert recogniser_sources[0].startswith("https://hf-mirror.com/")
     assert recogniser_sources[1].startswith("https://www.modelscope.cn/")
+
+
+def test_conditional_recall_detector_is_pinned_to_domestic_mirrors():
+    pin = md.FACE_SCRFD25G_W600K_R50_FILES["det_10g.onnx"]
+    assert pin == {
+        "size": 16923827,
+        "sha256": (
+            "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91"
+        ),
+    }
+    assert "hf-mirror.com" in md.FACE_W600K_R50_SOURCES[0]
+    assert "modelscope.cn" in md.FACE_W600K_R50_SOURCES[1]
 
 
 def test_prefetch_tool_refuses_to_run_when_offline_is_inherited():
@@ -402,7 +418,9 @@ def test_face_loader_admits_the_allowlisted_baked_root(tmp_path, monkeypatch):
 
     paths = md.ensure_face_model(str(model_dir), bundle="scrfd25g_w600k_r50")
 
-    assert set(paths) == {"scrfd_2.5g_bnkps.onnx", "w600k_r50.onnx"}
+    assert set(paths) == {
+        "scrfd_2.5g_bnkps.onnx", "det_10g.onnx", "w600k_r50.onnx",
+    }
     assert all(Path(path).parent == model_dir for path in paths.values())
 
 
