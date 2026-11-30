@@ -32,7 +32,7 @@ from plugins.face_runtime import (  # noqa: E402
     face_bundle_for,
     face_db_dir_for,
 )
-from utils.model_downloader import FACE_MODEL_BUNDLES  # noqa: E402
+from utils.model_downloader import FACE_BAKED_MODELS_ROOT, FACE_MODEL_BUNDLES  # noqa: E402
 
 MODEL_NAMES = sorted(FACE_MODELS)
 
@@ -52,7 +52,9 @@ def test_every_row_declares_the_full_contract(model):
     spec = FACE_MODELS[model]
     for key in ("dir", "det", "rec", "bundle", "description", "match_threshold"):
         assert key in spec, f"{model} is missing {key!r}"
-    assert spec["dir"].startswith("/models/"), spec["dir"]
+    assert spec["dir"].startswith(("/models/", FACE_BAKED_MODELS_ROOT + "/")), (
+        spec["dir"]
+    )
     assert spec["det"].endswith(".onnx") and spec["rec"].endswith(".onnx")
     # The description is what the card's dropdown shows; an empty one leaves the
     # operator picking between two opaque identifiers.
@@ -120,16 +122,15 @@ def test_an_unknown_model_names_the_ones_that_exist():
 
 # ── per-model match_threshold ────────────────────────────────────────────────
 #
-# A cosine threshold belongs to the embedding space, not to the plugin. Measured
-# over a 100-image LFW sample (4849 impostor pairs): buffalo_sc's impostors top
-# out at 0.323 and scrfd25g_edgeface_s's at 0.450, so one number cannot serve
-# both — 0.35 lets four of the latter's impostor pairs through.
+# A cosine threshold belongs to the embedding space, not to the plugin. The three
+# rows occupy measurably different score distributions (0.35 / 0.55 / 0.32 on the
+# local reference sets), so one number cannot serve all of them.
 
 
-def test_the_shipped_defaults_are_the_edgeface_pair_at_0_55():
+def test_the_shipped_defaults_are_the_w600k_r50_pair_at_0_32():
     """The configured product default, pinned so a drift is visible in review."""
-    assert DEFAULT_FACE_MODEL == "scrfd25g_edgeface_s"
-    assert DEFAULT_MATCH_THRESHOLD == 0.55
+    assert DEFAULT_FACE_MODEL == "scrfd25g_w600k_r50"
+    assert DEFAULT_MATCH_THRESHOLD == 0.32
     import yaml
     with open(PERCEPTION_ROOT / "config.yaml") as handle:
         face = yaml.safe_load(handle)["plugins"]["face_recognition"]
@@ -139,14 +140,16 @@ def test_the_shipped_defaults_are_the_edgeface_pair_at_0_55():
     assert face["match_threshold"] == DEFAULT_MATCH_THRESHOLD
 
 
-def test_the_two_shipped_models_disagree_about_the_threshold():
-    """Pins the measurement, not just the mechanism.
+def test_the_shipped_models_disagree_about_the_threshold():
+    """Pins the measurements, not just the mechanism.
 
     If these ever become equal, the per-model plumbing is dead code and the
     comments in FACE_MODELS are describing something that no longer happens.
     """
     assert FACE_MODELS["buffalo_sc"]["match_threshold"] == 0.35
     assert FACE_MODELS["scrfd25g_edgeface_s"]["match_threshold"] == 0.55
+    assert FACE_MODELS["scrfd25g_w600k_r50"]["match_threshold"] == 0.32
+    assert FACE_MODELS["scrfd25g_w600k_r50"]["flip_tta"] is True
 
 
 @pytest.mark.parametrize("model", MODEL_NAMES)

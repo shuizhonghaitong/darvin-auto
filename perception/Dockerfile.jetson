@@ -587,6 +587,35 @@ COPY perception/plugins/   /work/plugins/
 COPY perception/utils/     /work/utils/
 COPY perception/config.yaml /work/config.yaml
 COPY perception/deploy/    /deploy/
+COPY perception/tools/prefetch_face_models.py /work/tools/prefetch_face_models.py
+
+# ── Face model bake: SCRFD-2.5G + ArcFace-R50 (offline runtime) ────────────
+# The B-255 face stack ships SCRFD-2.5G-BNKPS detection plus InsightFace's
+# ArcFace-R50 (`w600k_r50.onnx` from buffalo_l) with horizontal-flip TTA. Both
+# pins live in utils/model_downloader.py: the detector is a single 3.3 MB file,
+# while the recogniser is published only inside a 289 MB buffalo_l.zip, so the
+# downloader verifies the archive then extracts and verifies that one member.
+# The install root is /opt/phanthy-motus/face-models, deliberately outside
+# /models: deploy/service.yml bind-mounts a host directory over /models, which
+# would mask build-baked weights. Only the writable roster stays on /models.
+#
+# This is the **only** place weights may be fetched. The two ENV lines below
+# make every later layer and the runtime strictly offline: ensure_face_model
+# raises before makedirs/locking/probing if a pinned file is absent or corrupt.
+# The prefetch tool verifies both files a second time and removes the lock and
+# staging artefacts, so the image cannot look like an interrupted download.
+#
+# Build cache: this sits after the source COPY because it imports
+# utils/model_downloader.py. It runs only when that source or the Dockerfile
+# changes; the 289 MB fetch is not repeated for unrelated edits above it.
+RUN cd /work && python3 tools/prefetch_face_models.py
+
+# PHANTHY_OFFLINE: never open a socket for weights at runtime.
+# PHANTHY_FACE_ONLY: this submission image runs the face card alone, keeping the
+# Orin's memory and inference concurrency bounded. main.py filters the plugin
+# list before construction, and forces face_recognition on.
+ENV PHANTHY_OFFLINE=1
+ENV PHANTHY_FACE_ONLY=1
 
 # ── Thai frontend self-check, on the real interpreter ──────────────────────────
 # Runs the frontend that was just copied in, on the Python this image actually

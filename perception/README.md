@@ -2313,41 +2313,79 @@ enrols new people from a photo, the live stream, or a batch package.
 
 ### Models
 
-Two detector+recogniser pairs, selected by `model` on the card (registry:
-`plugins/face_runtime.FACE_MODELS`). **`scrfd25g_edgeface_s` is the default**, at
-`match_threshold` 0.55 — see the table below for why that number and not 0.35.
+Three detector+recogniser pairs, selected by `model` on the card (registry:
+`plugins/face_runtime.FACE_MODELS`). **`scrfd25g_w600k_r50` is the default**, at
+`match_threshold` 0.32 with horizontal-flip TTA.
 
-`buffalo_sc` — the previous default. InsightFace's smallest pack that still ships
-landmarks (alignment needs them):
+`buffalo_sc` — InsightFace's smallest pack that still ships landmarks (alignment
+needs them):
 
 | File | Size | Role |
 |------|------|------|
 | `det_500m.onnx` | 2.5 MB | SCRFD-500M-BNKPS — detection + 5 keypoints |
 | `w600k_mbf.onnx` | 13 MB | ArcFace MobileFaceNet — 512-d embedding |
 
-`scrfd25g_edgeface_s` — the default. A bigger detector and a stronger recogniser,
-same contract:
+`scrfd25g_edgeface_s` — a bigger detector and EdgeFace-S recogniser, same contract:
 
 | File | Size | Role |
 |------|------|------|
 | `scrfd_2.5g_bnkps.onnx` | 3.3 MB | SCRFD-2.5G-BNKPS — detection + 5 keypoints |
 | `edgeface_s_gamma_05.onnx` | 15 MB | EdgeFace-S-GAMMA-0.5 — 512-d embedding |
 
+`scrfd25g_w600k_r50` — the shipped default. It reuses the SCRFD-2.5G detector and
+replaces EdgeFace with InsightFace's ArcFace-R50 (`w600k_r50.onnx` from
+`buffalo_l`). Recognition runs the original and horizontally mirrored aligned crop
+separately, sums the two embeddings, and L2-normalises the result:
+
+| File | Size | Role |
+|------|------|------|
+| `scrfd_2.5g_bnkps.onnx` | 3.3 MB | SCRFD-2.5G-BNKPS — detection + 5 keypoints |
+| `w600k_r50.onnx` | 174 MB | ArcFace-R50 (Glint360K) — 512-d embedding |
+
 Measured over a 100-image LFW sample (4849 impostor pairs, 2 genuine pairs), both
-pairs detected 99 of the 100 faces:
+smaller pairs detected 99 of the 100 faces:
 
 | | impostor p99 | impostor max | genuine | margin | `match_threshold` |
 |---|---|---|---|---|---|
 | `buffalo_sc` | 0.158 | 0.323 | 0.52 / 0.71 | +0.199 | 0.35 |
 | `scrfd25g_edgeface_s` | 0.246 | 0.450 | 0.70 / 0.88 | +0.252 | 0.55 |
 
-EdgeFace separates identities better, but its whole similarity distribution sits
-higher — which is why **`match_threshold` is per-model** and why reusing 0.35 on
-the second pair puts four of those impostor pairs over the line. Leave the key out
-of config to get the configured model's recommended value; an explicit value still
-wins, so a hand-tuned robot keeps its number.
+EdgeFace separates identities better than buffalo_sc, but its whole similarity
+distribution sits higher — which is why **`match_threshold` is per-model** and why
+reusing 0.35 on EdgeFace puts four of those impostor pairs over the line.
 
-**Adding a third pair is a row in `FACE_MODELS`, not a plugin.** What a candidate
+The B-255 r1 selection used a 230-attempt proxy set (150 enrolled people, 300
+gallery images, 150 known + 80 stranger attempts, with pose, occlusion, low-light,
+over-exposure, blur, small-JPEG and mirror cases). Detector/quality gates left 111
+usable known queries and 63 usable stranger queries:
+
+| pair | shipped threshold | Top-1 | known accept | stranger reject | impostor FPR |
+|---|---|---|---|---|---|
+| `scrfd25g_edgeface_s` (baseline) | 0.55 | 1.000 | 0.9189 | 0.9841 | 3.8e-5 |
+| `scrfd25g_w600k_r50` + flip TTA | 0.32 | 1.000 | 1.0000 | 0.9841 | 3.8e-5 |
+
+The shipped-threshold comparison is not an equal-FAR comparison. At the empirical
+FAR=1e-3 threshold, EdgeFace-S rejects 0.9365 of strangers at 0.3642, while R50
+rejects 0.9524 at 0.2359; both have 1.000 Top-1 and known accept. R50 therefore
+wins the tail on this proxy set as well as restoring 8.1 percentage points of
+known recall at its own operating point.
+
+At 0.32 the R50 pair's genuine-score minimum was 0.359 (p1 0.391), while the
+stranger tail left one of 63 strangers above the line and impostor FPR was
+3.8e-5. At 0.36 known recall began to fall, so 0.32 is the selected operating
+point. Matching remains max-over-samples: centroid matching lost stranger
+rejection in the same sweep.
+
+The latency measurements are x86-64 CPUExecutionProvider with four intra-op
+threads, not Orin results. R50 + flip TTA was 214.5 ms p50 / 273.4 ms p95
+end-to-end and peaked at 587.9 MB RSS in the selected-pair process; EdgeFace-S
+was 65.1 ms p50 at 282.4 MB. The x86 measurement misses the 150 ms target, so no
+ARM64/Jetson latency claim is made here.
+
+Leave the key out of config to get the configured model's recommended value; an
+explicit value still wins, so a hand-tuned robot keeps its number.
+
+**Adding another pair is a row in `FACE_MODELS`, not a plugin.** What a candidate
 has to satisfy: the detector emits **nine** outputs (score/bbox/kps for strides
 8/16/32, 2 anchors) because `plugins/scrfd_decode.py` decodes exactly that and
 alignment needs the landmarks; the recogniser takes 112x112 and returns 512-d,
@@ -2372,18 +2410,19 @@ and disables the suffix. The refusal stays as a backstop against pointing a mode
 a foreign store.
 
 The pin lives on buffalo_sc's row and **not** on "whichever model is the default",
-which matters now that the default has moved: keying it on `DEFAULT_FACE_MODEL`
+which matters now that the default has moved twice: keying it on `DEFAULT_FACE_MODEL`
 would hand the new default a store written by buffalo_sc — recreating the very
 `state: error` above — and orphan the real roster behind a `face_db-buffalo_sc` path
 nothing looks at. `tests/test_face_models_registry.py` pins exactly that.
 
 > **Upgrading an existing robot changes what it recognises.** The default moved to
-> `scrfd25g_edgeface_s`, and the roster moves with it, so a robot that had people
+> `scrfd25g_w600k_r50`, and the roster moves with it, so a robot that had people
 > enrolled comes up with an **empty** roster and recognises nobody until they are
-> re-enrolled. Nothing is destroyed — selecting `buffalo_sc` on the card brings the
-> old roster back intact — but the upgrade itself is silent apart from
-> `database.persons` dropping to 0. There is no migration, and § Why there is no
-> migration explains why not.
+> re-enrolled. Nothing is destroyed — selecting the previous `scrfd25g_edgeface_s`
+> or `buffalo_sc` row on the card brings its roster back intact — but the upgrade
+> itself is silent apart from `database.persons` dropping to 0. Automatic roster
+> migration only helps when aligned sample crops exist; older stores fall back to
+> re-enrolment, as § Migrating a roster explains.
 
 So switching is **not destructive** and switching back restores the previous roster
 intact. But the newly selected model **starts empty and recognises nobody** until
@@ -2675,6 +2714,19 @@ different places:
   disk in exchange for an unvalidated recogniser. If someone wants it, validate it
   against a real face set first and give it its own row and threshold.
 
+`scrfd25g_w600k_r50` reuses that detector and takes its recogniser directly from
+InsightFace's pinned `buffalo_l.zip` release. The image build verifies the
+288,621,354-byte archive's SHA256, extracts only `w600k_r50.onnx`, verifies that
+member's 174,383,860-byte size and SHA256, and installs it under
+`/opt/phanthy-motus/face-models/scrfd25g_w600k_r50/`. That path is deliberately
+outside `/models`: `deploy/service.yml` bind-mounts the host's
+`/opt/embodied/models` over `/models`, so weights baked there would be hidden by
+the deployment and the offline image would find no model. The roster and uploads
+still use `/models`; only the immutable weights use the baked root. The other
+networks in buffalo_l are never installed. After that prefetch layer the image sets
+`PHANTHY_OFFLINE=1`, so runtime loads the fixed local files and cannot fall back
+to a download.
+
 Either way the rule is the same as everywhere else: **re-download from COS and pin
 the hash of what came back**, not of what you uploaded.
 
@@ -2830,8 +2882,8 @@ smear that never matches anything again. Relax `min_face_px` / `blur_min` if you
 want identities at greater distance.
 
 `match_threshold` defaults to the configured model's value — **0.35** for
-`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`; see § Models for how those were
-measured and why they differ. Measured separations on `buffalo_sc`, same
+`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`, and **0.32** for
+`scrfd25g_w600k_r50`; see § Models for how those were measured and why they differ. Measured separations on `buffalo_sc`, same
 photo transformed: same face at half resolution **0.983**, same face +35
 brightness **0.979**, a different person **-0.108**. Real same-person /
 different-photo scores sit well below the first two, so **tune this against your own

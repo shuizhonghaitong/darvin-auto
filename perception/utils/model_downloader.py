@@ -343,6 +343,27 @@ def select_bundle_family(bundles: dict, family: str | None = None) -> str:
     return key
 
 
+def _offline_mode() -> bool:
+    """Whether this process is forbidden from fetching weights at runtime."""
+    return os.environ.get("PHANTHY_OFFLINE", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _offline_bundle_error(name: str, model_dir: str, files: dict) -> RuntimeError:
+    """Build the one error an offline start can give when its bundle is bad."""
+    missing = [
+        filename for filename in files
+        if not _file_matches(os.path.join(model_dir, filename), files[filename])
+    ]
+    return RuntimeError(
+        f"[model_downloader] {name}: PHANTHY_OFFLINE=1 but the local bundle at "
+        f"{model_dir} is missing or fails size/SHA256 verification: "
+        f"{', '.join(missing) or sorted(files)}. The image must bake these "
+        "weights in at build time (see perception/Dockerfile.jetson)."
+    )
+
+
 def ensure_verified_bundle(
     name: str, model_dir: str, base_url, files: dict, progress_cb=None
 ) -> dict[str, str]:
@@ -364,6 +385,11 @@ def ensure_verified_bundle(
     if _bundle_matches(model_dir, files):
         log.info(f"[model_downloader] {name}: verified bundle already at {model_dir}")
         return paths
+
+    if _offline_mode():
+        # Deliberately before makedirs/locking/probing: an offline runtime must
+        # not create directories or open a socket while discovering its mistake.
+        raise _offline_bundle_error(name, model_dir, files)
 
     os.makedirs(model_dir, exist_ok=True)
     # Platform instances share /models. Serialize the download so a cold
@@ -894,9 +920,49 @@ FACE_SCRFD25G_FILES = {
 }
 
 
+# SCRFD-2.5G-BNKPS + InsightFace ArcFace-R50 (Glint360K), the accuracy-first pair
+# shipped by this image. The detector is the same already-pinned SCRFD-2.5G above.
+# The recogniser is `w600k_r50.onnx` from InsightFace's buffalo_l pack, which is
+# only published inside a 289 MB ZIP: pinning that archive and extracting this one
+# member is what keeps the image from carrying the pack's five unused networks.
+FACE_SCRFD25G_W600K_R50_BASE = os.environ.get(
+    "FACE_SCRFD25G_W600K_R50_MODEL_BASE_URL",
+    f"{COS_BASE}/face/scrfd25g_edgeface_s",
+)
+# Build-baked face weights live outside `/models` because deploy/service.yml mounts
+# the host model directory over that path. Keeping the weights at an unmounted
+# read-only path is what makes the offline contract survive compose deployment.
+# This is an allowlisted second root for the face loader only, not a general
+# relaxation of require_models_subpath: roster writes still stay under /models.
+FACE_BAKED_MODELS_ROOT = "/opt/phanthy-motus/face-models"
+FACE_SCRFD25G_W600K_R50_FILES = {
+    "scrfd_2.5g_bnkps.onnx": FACE_SCRFD25G_FILES["scrfd_2.5g_bnkps.onnx"],
+    # Re-downloaded from buffalo_l.zip and hashed after extraction. 112x112 in,
+    # 512-d out; the ZIP itself is pinned separately below.
+    "w600k_r50.onnx": {
+        "size": 174383860,
+        "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+    },
+}
+FACE_BUFFALO_L_ARCHIVE = {
+    "url": os.environ.get(
+        "FACE_BUFFALO_L_ARCHIVE_URL",
+        "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+    ),
+    "filename": "buffalo_l.zip",
+    "size": 288621354,
+    "sha256": "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f",
+}
+FACE_BUFFALO_L_MEMBER = "w600k_r50.onnx"
+
+
 FACE_MODEL_BUNDLES = {
     "face": (FACE_MODEL_BASE, FACE_MODEL_FILES),
     "scrfd25g_edgeface_s": (FACE_SCRFD25G_BASE, FACE_SCRFD25G_FILES),
+    "scrfd25g_w600k_r50": (
+        FACE_SCRFD25G_W600K_R50_BASE,
+        FACE_SCRFD25G_W600K_R50_FILES,
+    ),
 }
 
 
@@ -915,7 +981,27 @@ def ensure_face_model(model_dir: str, bundle: str = "face",
             f"unknown face model bundle {bundle!r}; this build has "
             f"{sorted(FACE_MODEL_BUNDLES)}")
     base, files = spec
-    model_dir = require_models_subpath(model_dir)
+    try:
+        model_dir = require_models_subpath(model_dir)
+    except ValueError:
+        model_dir = require_models_subpath(model_dir, root=FACE_BAKED_MODELS_ROOT)
+    if bundle == "scrfd25g_w600k_r50":
+        det_name = "scrfd_2.5g_bnkps.onnx"
+        rec_name = FACE_BUFFALO_L_MEMBER
+        paths = ensure_verified_bundle(
+            bundle, model_dir, base, {det_name: files[det_name]},
+            progress_cb=progress_cb,
+        )
+        paths[rec_name] = ensure_verified_zip_member(
+            bundle,
+            model_dir,
+            FACE_BUFFALO_L_ARCHIVE["url"],
+            FACE_BUFFALO_L_ARCHIVE,
+            rec_name,
+            files[rec_name],
+            progress_cb=progress_cb,
+        )
+        return paths
     return ensure_verified_bundle(bundle, model_dir, base, files,
                                   progress_cb=progress_cb)
 
@@ -985,6 +1071,12 @@ def ensure_verified_archive(name: str, model_dir: str, url: str, entry: dict,
         log.info(f"[model_downloader] {name}: verified archive already at {model_dir}")
         return
 
+    if _offline_mode():
+        raise RuntimeError(
+            f"[model_downloader] {name}: PHANTHY_OFFLINE=1 but no verified "
+            f"archive is installed at {model_dir}. Bake it in at build time."
+        )
+
     os.makedirs(model_dir, exist_ok=True)
     # Same rationale as ensure_verified_bundle: instances share /models, so a
     # cold multi-instance launch must fetch one copy, not one per process.
@@ -1017,6 +1109,73 @@ def ensure_verified_archive(name: str, model_dir: str, url: str, entry: dict,
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def ensure_verified_zip_member(
+    name: str, model_dir: str, url: str, archive_metadata: dict,
+    member: str, file_metadata: dict, progress_cb=None,
+) -> str:
+    """Ensure one pinned file is installed from a pinned ZIP archive.
+
+    Some upstream releases only publish a bundle: InsightFace's buffalo_l pack is
+    a 289 MB ZIP containing several networks, while this deployment needs exactly
+    one of them. Downloading the archive gives a single checksum over the bytes a
+    robot receives; extracting only `member` keeps the other networks out of the
+    image. Both checksums are enforced before the file is accepted.
+    """
+    _check_bundle_relpath(member)
+    final = os.path.join(model_dir, member)
+    if _file_matches(final, file_metadata):
+        log.info(f"[model_downloader] {name}: verified {member} already at {model_dir}")
+        return final
+
+    if _offline_mode():
+        raise _offline_bundle_error(name, model_dir, {member: file_metadata})
+
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    flat = name.replace("/", "_")
+    lock_path = os.path.join(model_dir, f".{flat}.lock")
+    with open(lock_path, "a+b") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if _file_matches(final, file_metadata):
+                log.info(f"[model_downloader] {name}: verified {member} by another instance")
+                return final
+            with tempfile.TemporaryDirectory(prefix=f".{flat}-", dir=model_dir) as staging:
+                archive = os.path.join(staging, os.path.basename(url) or "archive.zip")
+                _fetch_pinned_file(name, url, archive, archive_metadata,
+                                   label=os.path.basename(url), progress_cb=progress_cb)
+                extracted = os.path.join(staging, member)
+                os.makedirs(os.path.dirname(extracted), exist_ok=True)
+                with zipfile.ZipFile(archive) as bundle:
+                    try:
+                        entry = bundle.getinfo(member)
+                    except KeyError as error:
+                        raise RuntimeError(
+                            f"[model_downloader] {name}: archive has no {member!r}; "
+                            f"members start with {bundle.namelist()[:5]}"
+                        ) from error
+                    if entry.is_dir():
+                        raise RuntimeError(
+                            f"[model_downloader] {name}: {member!r} is a directory")
+                    _check_bundle_relpath(entry.filename)
+                    with bundle.open(entry) as source, open(extracted, "wb") as output:
+                        while True:
+                            chunk = source.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            output.write(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+                _verify_pinned_file(extracted, file_metadata)
+                os.chmod(extracted, 0o644)
+                os.replace(extracted, final)
+            log.info(f"[model_downloader] {name}: verified {member} ready at {model_dir}")
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    return final
 
 
 def _archive_installed(marker: str, sha256: str) -> bool:

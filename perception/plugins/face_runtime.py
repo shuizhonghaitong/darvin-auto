@@ -5,13 +5,17 @@ plugins/face_runtime.py — 人脸检测 + 特征提取推理封装（无 ROS �
 Mirrors `plugins/ocr_runtime.py`'s role: everything that touches a model lives
 here, so `plugins/face.py` only deals with ROS, MCP and lifecycle.
 
-Two ONNX models, both from the InsightFace **buffalo_sc** pack — the smallest
-pack that still ships keypoints, which the alignment step needs:
+Two ONNX models per row. The shipped default is SCRFD-2.5G-BNKPS detection plus
+InsightFace ArcFace-R50 (`w600k_r50.onnx`, from the buffalo_l pack) recognition
+with horizontal-flip TTA; the smaller buffalo_sc pair remains selectable:
 
-    det_500m.onnx    SCRFD-500M-BNKPS   ~2.5 MB   detection + 5 landmarks
-    w600k_mbf.onnx   ArcFace MobileFaceNet ~13 MB  512-d embedding
+    scrfd_2.5g_bnkps.onnx  SCRFD-2.5G-BNKPS  ~3.3 MB  detection + 5 landmarks
+    w600k_r50.onnx         ArcFace-R50      ~174 MB   512-d embedding
+    det_500m.onnx          SCRFD-500M-BNKPS ~2.5 MB   detection + 5 landmarks
+    w600k_mbf.onnx         ArcFace MobileFaceNet ~13 MB 512-d embedding
 
-The `insightface` package is deliberately **not** a dependency: it pulls in
+Every detector must ship keypoints, because the alignment step needs them. The
+`insightface` package is deliberately **not** a dependency: it pulls in
 onnx, scikit-image, scikit-learn, Cython and a build toolchain, none of which
 are in the perception image, to wrap ~200 lines of pre/post-processing. Those
 200 lines are below instead. The decode follows upstream's `scrfd.py` exactly
@@ -33,7 +37,7 @@ import numpy as np
 
 from plugins import scrfd_decode
 from utils.cv2_compat import load_cv2
-from utils.model_downloader import ensure_face_model
+from utils.model_downloader import FACE_BAKED_MODELS_ROOT, ensure_face_model
 from utils.onnx_provider import ort_providers_for_device, warn_on_parked_cores
 
 # Imported at module scope, not lazily inside FaceAnalyzer, and that placement is
@@ -99,8 +103,8 @@ DEFAULT_FACE_MODEL_DIR = "/models/face/buffalo_sc"
 # behind a branch in `embed()`.
 #
 # It also has to supply a `match_threshold`, measured rather than guessed — cosine
-# thresholds are a property of the embedding space, and the two rows here differ by
-# 0.2. See each row for the numbers and how they were obtained.
+# thresholds are a property of the embedding space, and the rows here range from
+# 0.32 to 0.55. See each row for the numbers and how they were obtained.
 #
 # Changing the model invalidates the database: embeddings from different networks are
 # not comparable, and matching across them would silently confuse identities. The
@@ -160,9 +164,56 @@ FACE_MODELS = {
         # fails to recognise them, and record what you saw.
         "match_threshold": 0.55,
     },
+    # SCRFD-2.5G-BNKPS detection + InsightFace ArcFace R50 (Glint360K) recognition,
+    # with horizontal-flip TTA. This is the accuracy-first pair: the recogniser is
+    # the `w600k_r50.onnx` from InsightFace's buffalo_l pack, a much larger and
+    # stronger ArcFace backbone than either row above.
+    #
+    # Its weights deliberately live outside `/models`. `deploy/service.yml`
+    # bind-mounts the host's `/opt/embodied/models` over `/models`, which would
+    # hide anything baked at the old path. The image's read-only
+    # `/opt/phanthy-motus/face-models` is not mounted over, so the build-time
+    # prefetch remains the bytes the deployed container actually loads.
+    #
+    # Measured on the 230-query local proxy set (150 enrolled people, 300 gallery
+    # images, 150 known + 80 stranger queries, with pose/occlusion/low-light/
+    # overexposure/blur/small-JPEG/mirror hard cases):
+    #
+    #   pair                              Top-1  known accept  stranger reject
+    #   scrfd25g_edgeface_s @ 0.55        1.000  0.9189        0.9841
+    #   scrfd25g_w600k_r50 @ 0.32 (this)  1.000  1.0000        0.9841
+    #
+    # At equal empirical FAR=1e-3 the stranger rejection is 0.9524 for R50 versus
+    # 0.9365 for EdgeFace-S, with 1.000 Top-1 and known accept for both. Comparing
+    # each model at its own shipped threshold therefore avoids conflating a model
+    # change with an operating-point change.
+    #
+    # Flip TTA averages the original and horizontally mirrored embeddings, then
+    # L2-normalises. It raised stranger rejection here and cost a second recogniser
+    # pass; on the x86 4-thread proxy that pass took 119 ms p50, 142 ms p95 for the
+    # pair (detection + alignment + both embedding passes: 214.5 ms p50). That is
+    # over the 150 ms target on this host; the report records the shortfall rather
+    # than claiming an Orin number that was not measured.
+    #
+    # Threshold 0.32 is calibrated on this model space, not copied from EdgeFace.
+    # Genuine scores bottomed at 0.359 (p1 0.391); the stranger tail at 0.32 gave
+    # 98.4% rejection with only 3.8e-5 impostor FPR, while 0.36 began losing known
+    # queries. Keep matching at max-over-samples: centroid matching lost stranger
+    # rejection in the proxy sweep.
+    "scrfd25g_w600k_r50": {
+        "dir": f"{FACE_BAKED_MODELS_ROOT}/scrfd25g_w600k_r50",
+        "det": "scrfd_2.5g_bnkps.onnx",
+        "rec": "w600k_r50.onnx",
+        "bundle": "scrfd25g_w600k_r50",
+        "description": "SCRFD-2.5G 检测 + InsightFace ArcFace-R50 (w600k_r50) 识别（512 维，水平翻转 TTA，精度优先）",
+        "match_threshold": 0.32,
+        "flip_tta": True,
+    },
 }
-# The shipped default. Moved from `buffalo_sc` to the stronger pair: it separates
-# identities better on the same images (margin +0.252 vs +0.199; see each row).
+# The shipped default. Moved from `buffalo_sc` to the strongest measured pair:
+# on the 230-query proxy set w600k_r50 + flip TTA restored 100% known recall at
+# EdgeFace-S's 0.9841 stranger rejection, and at equal empirical FAR=1e-3 it
+# rejected 0.9524 versus 0.9365 for EdgeFace-S.
 #
 # This is a **breaking change for an existing roster**, and deliberately so rather
 # than silently: the default db_dir moves with the model, so a robot upgrading into
@@ -170,7 +221,7 @@ FACE_MODELS = {
 # re-enrolled. Embeddings cannot be migrated — they are in a different space. The
 # previous roster is not destroyed; selecting `buffalo_sc` on the card restores it
 # intact, because that row pins `/models/face_db`.
-DEFAULT_FACE_MODEL = "scrfd25g_edgeface_s"
+DEFAULT_FACE_MODEL = "scrfd25g_w600k_r50"
 # Per-model, because a cosine threshold is a property of the embedding space and
 # not of the plugin: see the measurements on each row above. An explicit
 # `match_threshold` in config still wins, so a robot that was tuned by hand keeps
@@ -239,7 +290,7 @@ def face_db_dir_for(model: str, db_dir: str) -> str:
     A row may pin its directory with a `db_dir` key, and `buffalo_sc` does: it owns
     `/models/face_db` permanently. That pin is attached to **buffalo_sc itself, not
     to whichever model is currently the default** — which matters, because the
-    default has since moved to `scrfd25g_edgeface_s`. Keying this on
+    default has since moved on twice (EdgeFace-S, then w600k_r50). Keying this on
     DEFAULT_FACE_MODEL instead (as the first cut did) would have handed the new
     default a roster written by buffalo_sc, reproducing the `state: error` this
     function exists to prevent, and simultaneously orphaned the existing roster
@@ -425,6 +476,7 @@ class FaceAnalyzer:
             )
         self._model = model
         det_name, rec_name = spec["det"], spec["rec"]
+        self._flip_tta = bool(spec.get("flip_tta", False))
         model_dir, bundle = face_bundle_for(model, model_dir)
 
         # Normally a no-op: the parent prefetched these so it could report
@@ -708,10 +760,20 @@ class FaceAnalyzer:
         """512-d L2-normalised embedding of an aligned 112x112 crop."""
         if aligned.shape[0] != _REC_INPUT_SIZE or aligned.shape[1] != _REC_INPUT_SIZE:
             aligned = self._cv2.resize(aligned, (_REC_INPUT_SIZE, _REC_INPUT_SIZE))
-        blob = aligned[:, :, ::-1].astype(np.float32)          # BGR → RGB
-        blob = (blob - 127.5) / 127.5
-        blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None])
-        vector = self._rec.run(None, {self._rec_input: blob})[0].reshape(-1)
+
+        def _pass(crop: np.ndarray) -> np.ndarray:
+            blob = crop[:, :, ::-1].astype(np.float32)          # BGR → RGB
+            blob = (blob - 127.5) / 127.5
+            blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None])
+            # Run the two TTA halves separately rather than as one batch: the
+            # shipped recogniser exports a fixed [1, 512] output, so ORT rejects
+            # (or warns about) a batch of two even though the input is dynamic.
+            return self._rec.run(None, {self._rec_input: blob})[0].reshape(-1)
+
+        vector = _pass(aligned)
+        if self._flip_tta:
+            mirrored = np.ascontiguousarray(aligned[:, ::-1])
+            vector = vector + _pass(mirrored)
         norm = float(np.linalg.norm(vector))
         if norm <= 1e-8:
             raise RuntimeError("recognition model returned a zero embedding")

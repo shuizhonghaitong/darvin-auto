@@ -14,7 +14,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   barcode          扫码（zxing-cpp，二维码/条形码，零模型，按需识别）
   table_db         表格数据库（导入 xlsx/csv，增删改查与计数，SQLite，只用标准库）
   pose             人体关键点与动作分类（COCO-17 + TensorRT，动作为几何规则）
-  face_recognition 人脸识别与建库（InsightFace buffalo_sc）
+  face_recognition 人脸识别与建库（默认 SCRFD-2.5G + ArcFace-R50，翻转 TTA）
 
 每个插件自带一个 `enabled` 开关，加载失败的插件不会拖垮其余插件 —— 它的卡片
 不出现在 dashboard 上，这一点是看得见的。
@@ -22,8 +22,8 @@ perception/main.py — Perception Stack bundle 统一入口。
 MCP 工具命名规则：{plugin_prefix}_{tool_name}
   例：asr_info, asr_start, asr_stop, tts_info, tts_start, tts_speak
 
-MCP server 端口: config.mcp_port（默认 15720）
-WebSocket ASR 端口: config.ws_port（默认 15721）
+MCP server 端口: MCP_PORT 环境变量 > config.mcp_port > 15720
+WebSocket ASR 端口: WS_PORT 环境变量 > config.ws_port > 15721
 """
 
 from __future__ import annotations
@@ -115,11 +115,91 @@ def _load_config() -> dict:
         return yaml.safe_load(f)
 
 
+# ── Port contract ─────────────────────────────────────────────────────────────
+#
+# The container contract is environment-first: the orchestrator may assign
+# MCP_PORT / WS_PORT dynamically, while config.yaml and the defaults are what a
+# hand-launched image uses. The order is strict and the value is validated, so a
+# typo fails at startup with the variable's name rather than binding to a
+# garbage or privileged port.
+DEFAULT_MCP_PORT = 15720
+DEFAULT_WS_PORT = 15721
+
+
+def _resolve_port(env_name: str, cfg: dict, config_key: str, default: int) -> int:
+    """Resolve one listening port: environment > config.yaml > default."""
+    raw = os.environ.get(env_name)
+    source = env_name
+    if raw is None or not str(raw).strip():
+        raw = cfg.get(config_key)
+        source = f"config.{config_key}"
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        port = int(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{source}={raw!r} is not an integer port") from error
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{source}={port} is outside the valid port range 1-65535")
+    return port
+
+
+def mcp_port_from_env(cfg: dict) -> int:
+    return _resolve_port("MCP_PORT", cfg, "mcp_port", DEFAULT_MCP_PORT)
+
+
+def ws_port_from_env(cfg: dict) -> int:
+    return _resolve_port("WS_PORT", cfg, "ws_port", DEFAULT_WS_PORT)
+
+
+# ── Face-only image mode ──────────────────────────────────────────────────────
+#
+# The B-255 Orin image runs the face card alone: every other plugin would add
+# model memory and inference concurrency the task does not need. This is an
+# opt-in build/runtime switch (Dockerfile.jetson sets it), never a default, so
+# the general perception image keeps all of its cards. The filter runs before
+# any plugin is constructed — importing or constructing a disabled plugin would
+# already pay its model and ORT memory cost.
+FACE_ONLY_ENV = "PHANTHY_FACE_ONLY"
+FACE_ONLY_PLUGIN = "face_recognition"
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
+
+
+def face_only_mode() -> bool:
+    return _env_flag(FACE_ONLY_ENV)
+
+
+def apply_face_only_filter(cfg: dict, enabled: bool | None = None) -> dict:
+    """Return a config whose plugin table contains only the face plugin.
+
+    Pure apart from reading the environment when `enabled` is omitted, so the
+    caller can test both branches without a live process. The face block is
+    copied and forced on: an image explicitly launched in face-only mode should
+    not come up with zero cards because config.yaml disabled the one it wanted.
+    All non-plugin top-level keys (ports, file intake) are preserved.
+    """
+    if enabled is None:
+        enabled = face_only_mode()
+    if not enabled:
+        return cfg
+    plugins = dict(cfg.get("plugins") or {})
+    face_cfg = dict(plugins.get(FACE_ONLY_PLUGIN) or {})
+    face_cfg["enabled"] = True
+    return {**cfg, "plugins": {FACE_ONLY_PLUGIN: face_cfg}}
+
+
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
 class PerceptionBundle:
     def __init__(self, cfg: dict, executor):
         self._plugins: list = []
+        cfg = apply_face_only_filter(cfg)
+        if face_only_mode():
+            log.info("PHANTHY_FACE_ONLY=1: only face_recognition will be loaded")
         plugins_cfg = cfg.get("plugins", {})
 
         # Built before ASR, and that order is load-bearing: ASR takes a handle
@@ -752,8 +832,8 @@ def main():
     global _bundle
 
     cfg      = _load_config()
-    mcp_port = int(cfg.get("mcp_port", 15720))
-    ws_port  = int(cfg.get("ws_port",  15721))
+    mcp_port = mcp_port_from_env(cfg)
+    ws_port  = ws_port_from_env(cfg)
 
     log.info(f"perception bundle starting, mcp_port={mcp_port}, ws_port={ws_port}")
     log.info(f"config: plugins.asr.enabled={cfg.get('plugins',{}).get('asr',{}).get('enabled')}, "

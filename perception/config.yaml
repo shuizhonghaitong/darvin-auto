@@ -558,14 +558,23 @@ plugins:
     # Which detector+recogniser pair to run. The registry is
     # plugins/face_runtime.FACE_MODELS and the card offers it as a dropdown:
     #
-    #   buffalo_sc           SCRFD-500M + ArcFace MobileFaceNet   2.5 + 13 MB
-    #   scrfd25g_edgeface_s  SCRFD-2.5G  + EdgeFace-S-GAMMA-0.5   3.3 + 15 MB
+    #   buffalo_sc            SCRFD-500M + ArcFace MobileFaceNet   2.5 + 13 MB
+    #   scrfd25g_edgeface_s   SCRFD-2.5G + EdgeFace-S-GAMMA-0.5    3.3 + 15 MB
+    #   scrfd25g_w600k_r50    SCRFD-2.5G + ArcFace-R50 (flip TTA)  3.3 + 174 MB
     #
-    # `scrfd25g_edgeface_s` is the more accurate pair — measured over a 100-image
-    # LFW sample it separates identities by +0.252 against buffalo_sc's +0.199,
-    # and both detectors found 99 of the 100 faces. It is **not** the default, and
-    # that is deliberate: embeddings from different networks are not comparable, so
-    # every already-registered person has to be re-enrolled under the new model.
+    # `scrfd25g_w600k_r50` is the shipped default. On the 230-query local proxy
+    # set (150 enrolled people, 300 gallery images, 150 known + 80 stranger
+    # queries, with pose/occlusion/low-light/overexposure/blur/small-JPEG/mirror
+    # hard cases) it reached Top-1 1.000 with 100% known recall and 0.9841
+    # stranger rejection at its calibrated 0.32 threshold. At its shipped 0.55
+    # threshold, EdgeFace-S had 0.9189 known recall at the same 0.9841 stranger
+    # rejection. At equal empirical FAR=1e-3, R50 rejected 0.9524 of strangers
+    # versus EdgeFace-S's 0.9365. Flip TTA averages the original and mirrored
+    # embeddings, then L2-normalises them; it costs a second recogniser pass.
+    #
+    # That is a deliberate breaking change for an existing roster: embeddings
+    # from different networks are not comparable, so every already-registered
+    # person has to be re-enrolled under the new model.
     #
     # Each model keeps its **own roster** (see `db_dir`), so switching is not
     # destructive and switching back restores the old one intact — but the new
@@ -573,14 +582,14 @@ plugins:
     # `database.persons` in the card's info to see which roster is loaded.
     #
     # Leave `match_threshold` unset when changing this — the default follows the
-    # model (0.35 / 0.55). A threshold copied across models is wrong in whichever
-    # direction the embedding space moved.
+    # model (0.35 / 0.55 / 0.32). A threshold copied across models is wrong in
+    # whichever direction the embedding space moved.
     #
     # **Changing this on a robot that already has a roster is a one-way door for
     # that roster**: the default db_dir moves with the model, so the robot comes up
     # recognising nobody until its people are re-enrolled. The old roster is not
     # destroyed — selecting buffalo_sc again restores it intact.
-    model: scrfd25g_edgeface_s
+    model: scrfd25g_w600k_r50
     # InsightFace buffalo_sc: SCRFD-500M detector + ArcFace MobileFaceNet.
     # Plain ONNX, so one bundle serves both JetPack lines and x86 dev hosts.
     # Left at the buffalo_sc path, which `model` overrides when it names another
@@ -602,8 +611,9 @@ plugins:
     # wheel (a CUDA build for Jetson is a per-JetPack wheel that must be hosted
     # on COS, like SHERPA_GPU_WHEEL). An explicit `gpu` that cannot be honoured
     # warns and degrades; `auto` does not warn, since cpu is the expected
-    # outcome there. The models are 2.5 MB + 13 MB, so cpu at 1 detection/second
-    # is the design point.
+    # outcome there. The shipped pair is 3.3 MB + 174 MB; the recogniser is the
+    # large half, so keep the detection rate near 1/second unless the device has
+    # a GPU and the latency budget has been measured there.
     device: auto
     num_threads: 2
     warmup: true
@@ -613,13 +623,14 @@ plugins:
     # confuses people, lower it if it fails to recognise them, and record what you
     # saw. Editable from the card.
     #
-    # 0.55 is the **scrfd25g_edgeface_s** scale, matching the `model` above. A
-    # threshold belongs to the embedding space, not to the plugin: buffalo_sc wants
-    # 0.35, and carrying 0.55 over to it would only ever fail to recognise people
-    # (the safe direction), while carrying 0.35 the other way put four impostor
-    # pairs out of 4849 over the line in the LFW sample. Delete this key to take
-    # whichever value the configured `model` recommends.
-    match_threshold: 0.55
+    # 0.32 is the **scrfd25g_w600k_r50** scale, matching the `model` above. A
+    # threshold belongs to the embedding space, not to the plugin: buffalo_sc
+    # wants 0.35 and scrfd25g_edgeface_s wants 0.55. On the proxy set the
+    # w600k_r50 genuine scores bottomed at 0.359 (p1 0.391), while 0.32 rejected
+    # 98.4% of strangers at 3.8e-5 impostor FPR; 0.36 began losing known
+    # queries. Delete this key to take whichever value the configured `model`
+    # recommends.
+    match_threshold: 0.32
     # Quality gate. A face below either bound is reported with person_id: null
     # rather than matched or auto-enrolled: matching a blurred 30 px face is a
     # coin flip, and enrolling one wastes an unknown-N slot forever.

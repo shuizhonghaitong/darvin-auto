@@ -264,10 +264,9 @@ TOOLS = [
             },
         },
         # Deliberately minimal, as in plugins/ocr.py: only what an operator
-        # meaningfully decides. `model` is advertised even though there is one entry
-        # today: the enum is generated from FACE_MODELS, so a second entry appears on
-        # the card without touching this file, and an operator who sees the field knows
-        # the choice exists. `model_dir` stays hidden — it points at a local copy of
+        # meaningfully decides. `model` is advertised and its enum is generated
+        # from FACE_MODELS, so another row appears on the card without touching
+        # this file. `model_dir` stays hidden — it points at a local copy of
         # whatever `model` selected, which is a deployment detail.
         # Expert knobs (model_dir, db_dir, device,
         # det_size, det_thresh, nms_thresh, num_threads, enroll_window_s,
@@ -279,8 +278,8 @@ TOOLS = [
                 # The description enumerates what each value actually is: `buffalo_sc`
                 # is InsightFace's *pack* name, not a network name, and an operator
                 # reading the card has no way to know it means SCRFD-500M + ArcFace
-                # MobileFaceNet. Generated from the registry so a second entry
-                # documents itself.
+                # MobileFaceNet. Generated from the registry so every row documents
+                # itself.
                 "auto_migrate_roster": {"type": "boolean", "default": True, "description": "引擎加载后在后台把另一个模型的花名册迁移到当前模型（用已存的人脸切图重算 embedding）。不阻塞识别——引擎先服务、花名册边跑边补，进度在 info 的 migration 字段里。每个(切图,模型)只算一次并永久保存，所以来回切模型不会重算。**这是唯一的迁移入口**：关掉就不迁移，换模型后需要重新录入每个人"},
                 "model":             {"type": "string", "enum": sorted(FACE_MODELS), "default": DEFAULT_FACE_MODEL, "description": "识别模型：" + "；".join(f"{name} = {spec['description']}" for name, spec in sorted(FACE_MODELS.items())) + "。切换模型会重新加载，并使已存样本失效——不同网络的 embedding 不可比较，已注册人员需重新录入"},
                 "device":            {"type": "string", "enum": ["auto", "cpu", "gpu"], "default": "auto", "description": "推理设备。auto=有 GPU 用 GPU，没有则用 CPU"},
@@ -416,9 +415,10 @@ def _gates(cfg: dict) -> dict:
         "blur_min": float(cfg.get("blur_min", DEFAULT_BLUR_MIN)),
         "dominance": float(cfg.get("subject_dominance", DEFAULT_SUBJECT_DOMINANCE)),
         # Defaults to the configured model's own threshold rather than one number
-        # for the plugin: buffalo_sc wants 0.35 and scrfd25g_edgeface_s wants 0.55
-        # (see FACE_MODELS). An explicit value in config still wins, so a robot
-        # tuned by hand keeps its number across a model switch.
+        # for the plugin: buffalo_sc wants 0.35, scrfd25g_edgeface_s 0.55, and
+        # scrfd25g_w600k_r50 0.32 (see FACE_MODELS). An explicit value in config
+        # still wins, so a robot tuned by hand keeps its number across a model
+        # switch.
         "match_threshold": float(cfg.get(
             "match_threshold",
             default_match_threshold(str(cfg.get("model", DEFAULT_FACE_MODEL))),
