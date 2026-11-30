@@ -313,6 +313,124 @@ class TestSharedBoardMultiAdapter(unittest.TestCase):
             self.assertLessEqual(len(seg), 180)
         self.assertEqual("".join(segs), text)
 
+    def test_no_undefined_names_in_tts_modules(self) -> None:
+        import builtins
+        import symtable
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__builtins__"
+        }
+        for rel in ("plugins/tts.py", "plugins/tts_shared.py", "main.py"):
+            path = _PERCEPTION_DIR / rel
+            src = path.read_text(encoding="utf-8")
+            top = symtable.symtable(src, str(path), "exec")
+            module_defined = {
+                s.get_name()
+                for s in top.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_global()
+            }
+
+            undefined = []
+
+            def _walk(tbl: symtable.SymbolTable) -> None:
+                for sym in tbl.get_symbols():
+                    if sym.is_global() and not sym.is_assigned() and not sym.is_imported():
+                        name = sym.get_name()
+                        if name not in module_defined and name not in builtin_names:
+                            undefined.append((tbl.get_name(), name))
+                for child in tbl.get_children():
+                    _walk(child)
+
+            _walk(top)
+            self.assertEqual(undefined, [], f"Undefined globals in {rel}: {undefined}")
+
+    def test_real_kokoro_and_board_reset_explicit_language_and_sub_for(self) -> None:
+        import types
+
+        stubs = {}
+        for mod_name in ("rclpy", "rclpy.node", "rclpy.qos", "audio_msgs", "audio_msgs.msg", "std_msgs", "std_msgs.msg"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = types.ModuleType(mod_name)
+                if mod_name == "rclpy.node":
+                    stubs[mod_name].Node = object
+                elif mod_name == "rclpy.qos":
+                    stubs[mod_name].QoSProfile = lambda *a, **kw: None
+                    stubs[mod_name].ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1, BEST_EFFORT=2)
+                    stubs[mod_name].HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+                    stubs[mod_name].DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+                elif mod_name == "audio_msgs.msg":
+                    stubs[mod_name].AudioData = object
+                elif mod_name == "std_msgs.msg":
+                    stubs[mod_name].String = object
+
+        with mock.patch.dict(sys.modules, stubs):
+            from plugins.tts import BoardMultiTTSAdapter, KokoroTTSAdapter
+
+        kokoro = object.__new__(KokoroTTSAdapter)
+        kokoro._language = "en-us"
+        kokoro._language_explicit = False
+        kokoro._voice_index = 0
+        kokoro._sid = 0
+        kokoro._manifest = {}
+        kokoro._resolve_sid = lambda idx, lang, strict=False: 10
+        kokoro._ja = lambda: None
+
+        kokoro.set_language("fr")
+        self.assertTrue(kokoro._language_explicit)
+        self.assertEqual(kokoro._language, "fr")
+        kokoro.reset_explicit_language()
+        self.assertFalse(kokoro._language_explicit)
+
+        board = object.__new__(BoardMultiTTSAdapter)
+        board._kokoro = kokoro
+        board._explicit_language = ""
+        board._speed = 1.0
+        board._max_resident_subs = 3
+        board._sub_state = {
+            k: {"state": "unloaded", "adapter": None, "error": None}
+            for k in BoardMultiTTSAdapter._SUB_MODELS
+        }
+        board._sub_lru = []
+        board._sub_lock = threading.Condition()
+        board._sub_synth_lock = threading.Lock()
+
+        board.set_language("es")
+        self.assertEqual(board._explicit_language, "es")
+        self.assertTrue(kokoro._language_explicit)
+        board.reset_explicit_language()
+        self.assertEqual(board._explicit_language, "")
+        self.assertFalse(kokoro._language_explicit)
+
+        # Concurrent _sub_for callers waiting on an in-flight _load_sub
+        started = threading.Event()
+        release = threading.Event()
+        fake_sub = object()
+
+        def _fake_load_sub(kind: str) -> None:
+            started.set()
+            release.wait(timeout=2.0)
+            with board._sub_lock:
+                board._sub_state[kind].update(state="ready", adapter=fake_sub, error=None)
+                board._sub_lru.append(kind)
+                board._sub_lock.notify_all()
+
+        board._load_sub = _fake_load_sub
+        results = []
+
+        def _caller() -> None:
+            results.append(board._sub_for("de"))
+
+        t1 = threading.Thread(target=_caller)
+        t1.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        t2 = threading.Thread(target=_caller)
+        t2.start()
+        time.sleep(0.05)
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(results, [fake_sub, fake_sub])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 _HEADER_STRUCT = struct.Struct("!I")
 _MAX_HEADER_BYTES = 128 * 1024
 _MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
-_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v4"
+_DEFAULT_SHARED_DIR = "/dev/shm/darvin_b273_tts_v5"
 _MIN_GPU_MEM_MB = 3000
 
 

@@ -1501,11 +1501,11 @@ class KokoroTTSAdapter(TTSAdapter):
             # Build now, not on the first utterance: a missing janome should stop
             # the config call with a clear error, not a speak.
             self._ja()
+        log.info("[tts] kokoro language -> %s (espeak %s), voice -> %s (global %d)",
+                 resolved, self._voice, self.voice_name, self._sid)
 
     def reset_explicit_language(self) -> None:
         self._language_explicit = False
-        log.info("[tts] kokoro language -> %s (espeak %s), voice -> %s (global %d)",
-                 resolved, self._voice, self.voice_name, self._sid)
 
 
 def _validate_kokoro_manifest(model_dir: str) -> dict:
@@ -1854,7 +1854,7 @@ class BoardMultiTTSAdapter(TTSAdapter):
         self._explicit_language = ""
         self._speed = speed
         self._max_resident_subs = max(
-            1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "1") or "1")
+            1, int(os.environ.get("TTS_BOARD_MAX_RESIDENT_SUBS", "3") or "3")
         )
         self._sub_state = {
             kind: {"state": "unloaded", "adapter": None, "error": None}
@@ -1876,6 +1876,19 @@ class BoardMultiTTSAdapter(TTSAdapter):
         log.info("[tts] board-multi: kokoro main engine up; "
                  "th/de/ru sub-engines configured for lazy LRU-%d loading",
                  self._max_resident_subs)
+        if os.environ.get("TTS_BOARD_PREWARM_SUBS", "1") != "0":
+            def _prewarm_subs() -> None:
+                try:
+                    for k in ("de", "ru", "th"):
+                        self._sub_for(k)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[tts] board sub-engine prewarm failed: %s", exc)
+
+            threading.Thread(
+                target=_prewarm_subs,
+                name="tts-board-sub-prewarm",
+                daemon=True,
+            ).start()
 
     def _evict_sub_locked(self, kind: str) -> bool:
         """Drop a resident sub-engine. Caller holds _sub_lock and _sub_synth_lock."""
@@ -1966,6 +1979,12 @@ class BoardMultiTTSAdapter(TTSAdapter):
         evicted = False
         with self._sub_lock:
             state = self._sub_state[kind]
+            deadline = time.monotonic() + 60.0
+            while state["state"] == "building":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._sub_lock.wait(timeout=min(1.0, remaining))
             if state["state"] == "ready" and state["adapter"] is not None:
                 if kind in self._sub_lru:
                     self._sub_lru.remove(kind)
@@ -1998,8 +2017,14 @@ class BoardMultiTTSAdapter(TTSAdapter):
             yield from self._kokoro.synthesize_stream(
                 self._sanitize_for_kokoro(text))
             return
+        adapter = (
+            self._sub_for(kind)
+            if self._max_resident_subs >= len(self._SUB_MODELS)
+            else None
+        )
         with self._sub_synth_lock:
-            adapter = self._sub_for(kind)
+            if self._max_resident_subs < len(self._SUB_MODELS):
+                adapter = self._sub_for(kind)
             if adapter is not None:
                 yield from adapter.synthesize_stream(text)
                 return
