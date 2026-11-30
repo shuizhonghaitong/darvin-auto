@@ -25,6 +25,42 @@ log = logging.getLogger(__name__)
 COS_BASE = "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public"
 
 
+_OFFLINE_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def offline_mode() -> bool:
+    """Whether runtime network access is forbidden.
+
+    The judge images set ``PHANTHY_OFFLINE=1``. In that mode an already-present
+    and verified bundle is reused, but a missing/corrupt file raises immediately:
+    no probe, no redirect, no retry, no ``urlopen``/``urlretrieve`` at all.
+    """
+    return os.environ.get("PHANTHY_OFFLINE", "").strip().lower() in _OFFLINE_TRUTHY
+
+
+def _offline_missing(name: str, model_dir: str, files: dict) -> None:
+    missing = []
+    for filename, metadata in files.items():
+        path = os.path.join(model_dir, filename)
+        if not os.path.isfile(path):
+            missing.append(f"{filename} (missing)")
+            continue
+        try:
+            _verify_pinned_file(path, metadata)
+        except (OSError, ValueError) as error:
+            missing.append(f"{filename} ({error})")
+    detail = "; ".join(missing) or "bundle did not match its size/SHA256 pins"
+    raise RuntimeError(
+        f"PHANTHY_OFFLINE=1: model '{name}' is not baked/verified at "
+        f"{model_dir}; refusing network download. {detail}"
+    )
+
+
+def _offline_guard(name: str, model_dir: str, files: dict = None) -> None:
+    if offline_mode():
+        _offline_missing(name, model_dir, files or {})
+
+
 def _notify_stage(name: str, stage_cb, stage: str) -> None:
     """Tell the caller which wait it is now in: "download" or "extract".
 
@@ -106,21 +142,44 @@ MODELS = {
 
 # ── whisper-base 8-language bundle (multi-source, size+SHA256 pinned) ─────────
 #
-# Fetched once at container start, before /ready may turn 200. Sources are
-# tried in order (github release assets first - raw.githubusercontent caches 404s
-# aggressively for large binaries; the canonical split is the guaranteed fallback) and a source is trusted only when *every* file verifies
-# against its pinned size and SHA256, so a dead or tampered host falls through
-# instead of degrading. The compact primary bundle re-quantises the decoder's
-# final projection (a Gemm node the canonical export leaves fp32, which is why
-# the canonical decoder is 130 MB) and keeps the whole footprint under 100 MB;
-# the canonical csukuangfj split is the fallback in case the primary host is
-# unreachable from the judge fleet. Provenance:
-# perception/tools/export_whisper_base_compact.py.
+# Fetched once at image-build time, before the container is ever started, and
+# verified again offline at runtime. Sources are tried in order and a source is
+# trusted only when *every* file verifies against its pinned size and SHA256,
+# so a dead or tampered host falls through instead of degrading.
+#
+# The canonical csukuangfj split is primary: on this panel its whole-file Thai
+# score was 67.68% versus 65.73% for the compact decoder, and Thai is the
+# hardest route language. The compact GitHub release remains a verified
+# fallback for networks that cannot reach Hugging Face. The compact export
+# re-quantises the decoder's final projection, which is why it is ~80 MB smaller.
+# Provenance: perception/tools/export_whisper_base_compact.py.
 
 WHISPER_BASE_8LANG_DOWNLOAD = "asr_whisper_base_8lang"
 
 # PINS are filled with the verified (size, sha256) of each source's files.
 WHISPER_BASE_8LANG_SOURCES = (
+    {
+        "name": "hf-mirror-canonical",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
+                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
+            "base-decoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
+                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
+            "base-tokens.txt": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+        },
+    },
+    {
+        "name": "huggingface-canonical",
+        "files": {
+            "base-encoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
+                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
+            "base-decoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
+                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
+            "base-tokens.txt": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
+                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+        },
+    },
     {
         "name": "github-release-compact",
         "files": {
@@ -148,29 +207,53 @@ WHISPER_BASE_8LANG_SOURCES = (
                                 "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
         },
     },
-    {
-        "name": "hf-mirror-canonical",
-        "files": {
-            "base-encoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
-                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
-            "base-decoder.int8.onnx": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
-                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
-            "base-tokens.txt": {"url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
-                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
-        },
-    },
-    {
-        "name": "huggingface-canonical",
-        "files": {
-            "base-encoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
-                                       "size": 29120534, "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
-            "base-decoder.int8.onnx": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx",
-                                       "size": 130672026, "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
-            "base-tokens.txt": {"url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
-                                "size": 816730, "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
-        },
-    },
 )
+
+
+SENSEVOICE_INT8_FILES = {
+    "model.int8.onnx": {
+        "size": 239233841,
+        "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    },
+    "tokens.txt": {
+        "size": 315894,
+        "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+    },
+}
+
+# Kept baked even though this panel selected the canonical base weights: the
+# submission contract asks for whisper-small int8 to be available offline, and
+# keeping the pinned set here makes a future route flip a config change rather
+# than a rebuild. It is never loaded by the selected dual route.
+WHISPER_SMALL_INT8_FILES = {
+    "small-encoder.int8.onnx": {
+        "size": 112442483,
+        "sha256": "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9",
+    },
+    "small-decoder.int8.onnx": {
+        "size": 262226114,
+        "sha256": "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+    },
+    "small-tokens.txt": {
+        "size": 816730,
+        "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+    },
+}
+
+SILERO_VAD_FILES = {
+    "silero_vad.onnx": {
+        "size": 643854,
+        "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+    },
+}
+
+SENSEVOICE_ARCHIVE_URL = (
+    f"{COS_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.zip"
+)
+WHISPER_SMALL_BASE_URL = (
+    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main"
+)
+DUAL_ASR_LANGUAGES = frozenset({"zh", "en", "ja", "ko"})
 
 
 def _sha256_file(path: str) -> str:
@@ -182,6 +265,17 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+def _whisper_base_8lang_matches(model_dir: str) -> bool:
+    """Whether model_dir holds a complete bundle from any pinned source.
+
+    The compact release and the canonical csukuangfj split are not
+    byte-identical (the compact decoder is smaller), so accepting only source
+    zero would reject a perfectly valid baked fallback at runtime.
+    """
+    return any(_bundle_matches(model_dir, source["files"])
+               for source in WHISPER_BASE_8LANG_SOURCES)
+
+
 def _fetch_whisper_source(source: dict, model_dir: str, progress_cb=None) -> None:
     """Download every file of one source, verifying size + SHA256 before rename."""
     for filename, meta in source["files"].items():
@@ -190,6 +284,8 @@ def _fetch_whisper_source(source: dict, model_dir: str, progress_cb=None) -> Non
                 and _sha256_file(dest) == meta["sha256"]:
             log.info(f"[model_downloader] whisper-base-8lang: {filename} already verified")
             continue
+        if offline_mode():
+            _offline_missing("whisper-base-8lang", model_dir, source["files"])
         tmp = dest + ".part"
         log.info(f"[model_downloader] whisper-base-8lang: fetching {filename} from "
                  f"'{source['name']}' ({meta['size'] / 1024 / 1024:.1f} MB) ...")
@@ -228,11 +324,13 @@ def ensure_whisper_base_8lang(model_dir: str, progress_cb=None, stage_cb=None) -
     lock serialises the 3 judge instances that share /models.
     """
     marker = os.path.join(model_dir, ".whisper-base-8lang.verified")
-    if os.path.exists(marker):
-        with open(marker) as fh:
-            via = fh.read().strip()
+    if _whisper_base_8lang_matches(model_dir):
+        via = "marker" if os.path.exists(marker) else "size+SHA256"
         log.info(f"[model_downloader] whisper-base-8lang: already verified ({via}) at {model_dir}")
         return
+    if offline_mode():
+        _offline_missing("whisper-base-8lang", model_dir,
+                         WHISPER_BASE_8LANG_SOURCES[0]["files"])
 
     os.makedirs(model_dir, exist_ok=True)
     lock_path = os.path.join(model_dir, ".whisper-base-8lang.lock")
@@ -240,7 +338,7 @@ def ensure_whisper_base_8lang(model_dir: str, progress_cb=None, stage_cb=None) -
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            if os.path.exists(marker):
+            if _whisper_base_8lang_matches(model_dir):
                 log.info("[model_downloader] whisper-base-8lang: fetched by another instance")
                 return
             last_error = None
@@ -263,6 +361,116 @@ def ensure_whisper_base_8lang(model_dir: str, progress_cb=None, stage_cb=None) -
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def ensure_sensevoice_int8(model_dir: str, progress_cb=None) -> dict[str, str]:
+    """Ensure the pinned SenseVoice int8 files extracted from the COS zip exist.
+
+    SenseVoice is published as one archive, not as a base URL plus per-file
+    names, so it cannot go through ``_download_verified_bundle``. Only the two
+    files the adapter needs are extracted; each is staged beside the target,
+    checked against its pinned size/SHA256, and only then renamed into place.
+    """
+    paths = {
+        filename: os.path.join(model_dir, filename)
+        for filename in SENSEVOICE_INT8_FILES
+    }
+    if _bundle_matches(model_dir, SENSEVOICE_INT8_FILES):
+        log.info("[model_downloader] asr_sensevoice_int8: verified bundle already at %s",
+                 model_dir)
+        return paths
+    if offline_mode():
+        _offline_missing("asr_sensevoice_int8", model_dir, SENSEVOICE_INT8_FILES)
+
+    os.makedirs(model_dir, exist_ok=True)
+    lock_path = os.path.join(model_dir, ".asr_sensevoice_int8.lock")
+    with open(lock_path, "a+b") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if _bundle_matches(model_dir, SENSEVOICE_INT8_FILES):
+                log.info("[model_downloader] asr_sensevoice_int8: verified by another instance")
+                return paths
+
+            with tempfile.TemporaryDirectory(
+                    prefix=".asr_sensevoice_int8-", dir=model_dir) as staging:
+                archive = os.path.join(staging, "sensevoice.zip")
+                last_error = None
+                for attempt in range(1, 4):
+                    try:
+                        log.info("[model_downloader] asr_sensevoice_int8: downloading "
+                                 "archive (attempt %s/3) ...", attempt)
+                        with urlopen(SENSEVOICE_ARCHIVE_URL, timeout=120) as response,                                 open(archive, "wb") as output:
+                            while True:
+                                chunk = response.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                output.write(chunk)
+                        break
+                    except Exception as error:  # noqa: BLE001
+                        last_error = error
+                        log.warning("[model_downloader] asr_sensevoice_int8: attempt "
+                                    "%s failed: %s", attempt, error)
+                        if attempt < 3:
+                            time.sleep(2.0 * attempt)
+                else:
+                    raise RuntimeError(
+                        "failed to download SenseVoice archive: %s" % last_error)
+
+                with zipfile.ZipFile(archive) as zf:
+                    members = [name for name in zf.namelist()
+                               if not name.endswith("/")]
+                    for filename, metadata in SENSEVOICE_INT8_FILES.items():
+                        candidates = [name for name in members
+                                      if name == filename or name.endswith("/" + filename)]
+                        if len(candidates) != 1:
+                            raise RuntimeError(
+                                "SenseVoice archive must contain exactly one %s; found %r"
+                                % (filename, candidates))
+                        staged = os.path.join(staging, filename)
+                        with zf.open(candidates[0]) as src, open(staged, "wb") as dst:
+                            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                                dst.write(chunk)
+                        _verify_pinned_file(staged, metadata)
+
+                for filename in SENSEVOICE_INT8_FILES:
+                    os.replace(os.path.join(staging, filename), paths[filename])
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    log.info("[model_downloader] asr_sensevoice_int8: verified at %s", model_dir)
+    return paths
+
+
+def ensure_dual_asr_models(root: str = "/models/sherpa-onnx",
+                           language: str | None = None,
+                           progress_cb=None) -> dict[str, str]:
+    """Verify the one routed ASR model for this instance, plus the pinned VAD.
+
+    ``language`` is the already-normalised two-letter code. Chinese, English,
+    Japanese and Korean use SenseVoice; every other value (including ``None``
+    for auto-detect) uses the canonical Whisper base bundle. Only that route's
+    weights are required at runtime, so a container never validates or loads
+    the unused recogniser.
+
+    In ``PHANTHY_OFFLINE=1`` mode every file must already exist and match its
+    size/SHA256 pin; there is no probe, retry or download. Returns the absolute
+    paths that were verified.
+    """
+    lang = str(language or "").strip().lower()
+    route = "sensevoice" if lang in DUAL_ASR_LANGUAGES else "whisper-base-8lang"
+    if route == "sensevoice":
+        model_dir = os.path.join(root, "sensevoice")
+        paths = ensure_sensevoice_int8(model_dir, progress_cb=progress_cb)
+    else:
+        model_dir = os.path.join(root, "whisper-base-8lang")
+        ensure_whisper_base_8lang(model_dir, progress_cb=progress_cb)
+        paths = {filename: os.path.join(model_dir, filename)
+                 for filename in WHISPER_BASE_8LANG_SOURCES[0]["files"]}
+    vad_paths = ensure_verified_bundle(
+        "silero_vad", os.path.join(root, "vad"), COS_BASE,
+        SILERO_VAD_FILES, progress_cb=progress_cb)
+    return {**paths, **vad_paths, "route": route}
+
+
 def ensure_model(name: str, model_dir: str, progress_cb=None,
                  stage_cb=None) -> None:
     """Ensure model files exist in model_dir. Download from COS if missing.
@@ -283,6 +491,11 @@ def ensure_model(name: str, model_dir: str, progress_cb=None,
     if os.path.exists(check_path):
         log.info(f"[model_downloader] {name}: already exists at {model_dir}")
         return
+    if offline_mode():
+        raise RuntimeError(
+            f"PHANTHY_OFFLINE=1: model '{name}' is not present at {model_dir} "
+            f"(missing {info['check_file']}); refusing network download"
+        )
 
     os.makedirs(model_dir, exist_ok=True)
     lock_path = os.path.join(model_dir, f".{name}.lock")
@@ -303,6 +516,11 @@ def ensure_model(name: str, model_dir: str, progress_cb=None,
 def _download_model(name: str, info: dict, model_dir: str, check_path: str,
                     progress_cb=None, stage_cb=None) -> None:
     """Fetch one legacy model into model_dir. Caller holds the per-model lock."""
+    if offline_mode():
+        raise RuntimeError(
+            f"PHANTHY_OFFLINE=1: model '{name}' is not present at {model_dir}; "
+            "refusing network download"
+        )
     url = info["url"]
     log.info(f"[model_downloader] {name}: downloading from {url} ...")
 
@@ -523,6 +741,11 @@ def ensure_verified_bundle(
     if _bundle_matches(model_dir, files):
         log.info(f"[model_downloader] {name}: verified bundle already at {model_dir}")
         return paths
+    # Check before os.makedirs and before any source probe: offline is an
+    # explicit contract, and creating directories or issuing a Range request
+    # still counts as touching the network/filesystem for a missing bundle.
+    if offline_mode():
+        _offline_missing(name, model_dir, files)
 
     os.makedirs(model_dir, exist_ok=True)
     # Platform instances share /models. Serialize the download so a cold
@@ -617,6 +840,11 @@ def _fetch_pinned_file(
     monotonic 0-100% instead of restarting at 0 for the second file. The pinned
     size is the denominator — no reliance on Content-Length.
     """
+    if offline_mode():
+        raise RuntimeError(
+            f"PHANTHY_OFFLINE=1: cannot download {name}/{label or os.path.basename(destination)}; "
+            f"expected a verified file at {destination}"
+        )
     label = label or os.path.basename(destination)
     total_bytes = total_bytes or int(metadata.get("size") or 0)
     last_error = None
@@ -703,6 +931,10 @@ def _probe_source(source: str, filename: str) -> float:
     Hosts that ignore Range simply deliver the first chunk before we stop
     reading, which measures the same thing.
     """
+    if offline_mode():
+        raise RuntimeError(
+            "PHANTHY_OFFLINE=1: refusing to probe a model source over the network"
+        )
     url = _source_url(source, filename)
     request = Request(url, headers={"Range": f"bytes=0-{_PROBE_BYTES - 1}"})
     start = time.monotonic()

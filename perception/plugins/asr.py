@@ -7,6 +7,7 @@ Pipeline: Audio → ONNX VAD → KWS (wake word gate) → ASR transcription
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -713,7 +714,7 @@ TOOLS = [
                 # The two paraformers and zipformer-en were dropped for accuracy;
                 # REMOVED_ASR_MODELS maps a card still holding one onto its
                 # replacement rather than letting it fail to resolve.
-                "asr_model":     {"type": "string", "enum": ["whisper-base-8lang", "x-asr-zh-en", "parakeet-en", "sensevoice-small"], "description": "ASR model (whisper-base-8lang = Whisper base multilingual offline, compact int8, 8 board languages de/en/es/fr/ja/ru/th/zh via ASR_LANGUAGE; x-asr-zh-en = bilingual offline transducer with hotwords; parakeet-en = English offline CTC, noise-robust; sensevoice-small = multilingual offline, zh/en/ja/ko/yue only)", "default": "whisper-base-8lang", "scope": "shared"},
+                "asr_model":     {"type": "string", "enum": ["dual-asr-8lang", "whisper-base-8lang", "x-asr-zh-en", "parakeet-en", "sensevoice-small"], "description": "ASR model (dual-asr-8lang = default, routes zh/en/ja/ko to SenseVoice int8 and de/es/fr/ru/th/unknown to canonical Whisper-base int8, one resident model per instance; whisper-base-8lang = Whisper base multilingual offline; x-asr-zh-en = bilingual offline transducer with hotwords; parakeet-en = English offline CTC, noise-robust; sensevoice-small = multilingual offline, zh/en/ja/ko/yue only)", "default": "dual-asr-8lang", "scope": "shared"},
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
                 # field for the rest rather than offering a choice that would be
@@ -1052,19 +1053,19 @@ class SherpaOnnxXASRAdapter(ASRAdapter):
 class SherpaOnnxWhisperAdapter(ASRAdapter):
     """Offline Whisper-base (multilingual, 8 board languages) via sherpa-onnx.
 
-    Compact int8 bundle (encoder+decoder re-quantised with the final Gemm
-    projection included, ~60 MB total, 74 M params — under the board's 100 M
-    model-size monitor). Whisper bakes the language into the decoder at
-    construction (the SOT token), so this adapter keeps a small LRU of
-    recognisers keyed by the parsed 2-letter code ("" = auto-detect). An
-    evaluation instance is single-language (ASR_LANGUAGE), so the LRU almost
-    never exceeds 1-2 sessions: ~60-120 MB of RAM each, comfortably inside
-    the 3-instance Orin-8G budget. See perception/README.md "whisper-base-8lang".
+    Canonical multilingual int8 bundle (encoder+decoder, 74 M params — under
+    the board's 100 M model-size monitor). Whisper bakes the language into the
+    decoder at construction (the SOT token), so this adapter keeps a small LRU
+    of recognisers keyed by the parsed 2-letter code ("" = auto-detect). The
+    router caps the LRU at one session, keeping a single child resident inside
+    the 3-instance Orin-8G budget. See perception/README.md
+    "whisper-base-8lang".
     """
 
     _MAX_RECOGNISERS = 2
 
-    def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
+    def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2,
+                 language: str | None = None, max_recognisers: int | None = None):
         from utils.onnx_provider import pick_weights, provider_for_device
 
         encoder = pick_weights(model_dir, "base-encoder.int8.onnx",
@@ -1081,7 +1082,14 @@ class SherpaOnnxWhisperAdapter(ASRAdapter):
         self._lock = threading.Lock()
         self._cache: "OrderedDict[str, object]" = OrderedDict()
         # ASR_LANGUAGE env is the per-instance hint the judge sets; '' = auto.
-        self._default_language = default_asr_language()
+        # The router passes its parsed route explicitly and caps the cache at
+        # one session, so a cross-language switch cannot retain 2 x ~250 MB.
+        self._default_language = (
+            default_asr_language() if language is None
+            else (parse_asr_language(language) or "")
+        )
+        self._max_recognisers = max(
+            1, int(max_recognisers or self._MAX_RECOGNISERS))
         self._get_recognizer(self._default_language)
         log.info(f"[asr] whisper adapter ready: {encoder} / {decoder} "
                  f"default_language={self._default_language or 'auto'} "
@@ -1094,6 +1102,14 @@ class SherpaOnnxWhisperAdapter(ASRAdapter):
             if rec is not None:
                 self._cache.move_to_end(language)
                 return rec
+            # Evict before constructing the replacement. Loading first would
+            # leave both native ORT sessions resident at the same time, briefly
+            # doubling the model footprint during a cross-language switch.
+            while len(self._cache) >= self._max_recognisers:
+                evicted, old_rec = self._cache.popitem(last=False)
+                log.info(f"[asr] evicted whisper recogniser (language={evicted or 'auto'})")
+                del old_rec, evicted
+                gc.collect()
             rec = sherpa_onnx.OfflineRecognizer.from_whisper(
                 encoder=self._encoder,
                 decoder=self._decoder,
@@ -1104,9 +1120,6 @@ class SherpaOnnxWhisperAdapter(ASRAdapter):
                 provider=self._provider,
             )
             self._cache[language] = rec
-            while len(self._cache) > self._MAX_RECOGNISERS:
-                evicted, _ = self._cache.popitem(last=False)
-                log.info(f"[asr] evicted whisper recogniser (language={evicted or 'auto'})")
             return rec
 
     def transcribe(self, wav_bytes: bytes, language: str) -> str:
@@ -1127,13 +1140,113 @@ class SherpaOnnxWhisperAdapter(ASRAdapter):
             return ""
         samples = struct.unpack(f"<{n}h", pcm)
         float_samples = [s / 32768.0 for s in samples]
-        # 500 ms tail padding, same as the sensevoice adapter: without it the
-        # decoder can truncate the last token on hard-cut VAD segments.
-        float_samples += [0.0] * int(SAMPLE_RATE * 0.5)
+        # One second of tail padding. Thai needs more than the previous 500 ms
+        # to finish the final token: on the local 8-language panel, moving from
+        # 0.5 s to 1.0 s raised th from 67.68 to 71.40 while de/es/ru stayed
+        # within measurement noise (fr also improved). Two seconds helps Thai
+        # only marginally and starts costing de/es, so one second is the
+        # balanced choice.
+        float_samples += [0.0] * int(SAMPLE_RATE * 1.0)
         stream = rec.create_stream()
         stream.accept_waveform(SAMPLE_RATE, float_samples)
         rec.decode_streams([stream])
         return stream.result.text.strip()
+
+
+class RoutedMultilingualAsrAdapter(ASRAdapter):
+    """One resident recogniser, selected from the utterance's language.
+
+    zh/en/ja/ko -> SenseVoice-small int8; everything else, including an empty
+    or unknown language tag -> the canonical Whisper-base 8-language bundle.
+
+    The adapter deliberately holds exactly one child recogniser. On a route
+    change it drops the previous child before constructing the next one, which
+    keeps a 3-instance Orin-8G deployment inside the per-instance RSS budget
+    instead of pinning both models in every container.
+
+    Lazy load is per route, not eager for both: a judge instance configured
+    with ASR_LANGUAGE=de never opens SenseVoice unless a later WebSocket frame
+    explicitly asks for zh/en/ja/ko.
+    """
+
+    def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2,
+                 language: str | None = None):
+        self._root = model_dir
+        self._device = device
+        self._num_threads = num_threads
+        self._lock = threading.RLock()
+        self._adapter: ASRAdapter | None = None
+        self._active_model: str | None = None
+        self._active_language: str | None = None
+        self._default_language = (
+            default_asr_language() if language is None
+            else (parse_asr_language(language) or "")
+        )
+        self._activate(self._default_language)
+
+    @staticmethod
+    def model_for_language(language: str | None) -> str:
+        lang = parse_asr_language(language) or ""
+        return "sensevoice-small" if lang in {"zh", "en", "ja", "ko"} \
+            else "whisper-base-8lang"
+
+    @property
+    def active_model(self) -> str | None:
+        return self._active_model
+
+    def _activate(self, language: str | None) -> ASRAdapter:
+        parsed = parse_asr_language(language) or ""
+        model = self.model_for_language(parsed)
+        with self._lock:
+            if self._adapter is not None and self._active_model == model:
+                return self._adapter
+
+            # Drop the previous route BEFORE loading the new one. Assigning
+            # None releases the ORT sessions; gc.collect() makes freed native
+            # allocations visible to the next load rather than waiting for a
+            # cyclic collection that may never arrive.
+            old = self._adapter
+            self._adapter = None
+            self._active_model = None
+            if old is not None:
+                del old
+                gc.collect()
+                log.info("[asr] dual route: dropped previous model before switch")
+
+            from utils.model_downloader import ensure_dual_asr_models
+            ensure_dual_asr_models(self._root, parsed)
+
+            if model == "sensevoice-small":
+                adapter = SherpaOnnxSenseVoiceAdapter(
+                    os.path.join(self._root, "sensevoice"),
+                    self._device, self._num_threads)
+            else:
+                adapter = SherpaOnnxWhisperAdapter(
+                    os.path.join(self._root, "whisper-base-8lang"),
+                    self._device, self._num_threads,
+                    language=parsed, max_recognisers=1)
+            self._adapter = adapter
+            self._active_model = model
+            self._active_language = parsed
+            log.info("[asr] dual route: %r -> %s", parsed or "auto", model)
+            return adapter
+
+    def _selected(self, language: str | None) -> ASRAdapter:
+        parsed = parse_asr_language(language) or self._default_language
+        return self._activate(parsed)
+
+    def transcribe(self, wav_bytes: bytes, language: str) -> str:
+        return self._selected(language).transcribe(wav_bytes, language)
+
+    def transcribe_rich(self, wav_bytes: bytes, language: str,
+                        include_emotion: bool = False) -> tuple[str, dict]:
+        return self._selected(language).transcribe_rich(
+            wav_bytes, language, include_emotion)
+
+    def transcribe_aligned(self, wav_bytes: bytes, language: str,
+                           include_emotion: bool = False) -> tuple[str, dict, dict | None]:
+        return self._selected(language).transcribe_aligned(
+            wav_bytes, language, include_emotion)
 
 
 # ASR model registry.
@@ -1217,8 +1330,19 @@ ASR_MODELS = {
                     "dir": "/models/sherpa-onnx/sensevoice-gpu"},
         },
     },
+    "dual-asr-8lang": {
+        "label": "Dual routed ASR (SenseVoice zh/en/ja/ko + canonical Whisper-base de/es/fr/ru/th, int8)",
+        "adapter": RoutedMultilingualAsrAdapter,
+        "devices": {
+            # One child model is resident per instance. Measured peak VmHWM on
+            # the local panel: SenseVoice 470 MB, canonical Whisper-base 438 MB;
+            # a route switch drops the old child before loading the next.
+            "cpu": {"download": "asr_dual_8lang", "dtype": "int8",
+                    "dir": "/models/sherpa-onnx"},
+        },
+    },
     "whisper-base-8lang": {
-        "label": "Whisper Base 8-lang (de/en/es/fr/ja/ru/th/zh, offline, compact int8)",
+        "label": "Whisper Base 8-lang (de/en/es/fr/ja/ru/th/zh, offline, canonical int8)",
         "adapter": SherpaOnnxWhisperAdapter,
         "devices": {
             # cpu on both JetPack lines: 74 M params, ~60 MB int8 bundle,
@@ -1231,7 +1355,7 @@ ASR_MODELS = {
     },
 }
 
-DEFAULT_ASR_MODEL = "whisper-base-8lang"
+DEFAULT_ASR_MODEL = "dual-asr-8lang"
 
 # Models that used to be in the registry, and what a card configured for one
 # now gets instead.
@@ -1411,9 +1535,17 @@ def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
     from utils.model_progress import fetch_status
     _on_progress, _on_stage = fetch_status(
         None if on_status is None else _status, model_name)
-    if spec["download"] == "asr_whisper_base_8lang":
-        # Multi-source, size+SHA256-pinned bundle (github-compact primary,
-        # canonical csukuangfj split as fallback). Not an archive, so no
+    if spec["download"] == "asr_dual_8lang":
+        # Verify only the route this instance will actually load. With baked
+        # weights PHANTHY_OFFLINE=1 makes this a size/SHA256 check only; it can
+        # never fall through to a probe or download.
+        from utils.model_downloader import ensure_dual_asr_models
+        lang = cfg.get("language") or default_asr_language()
+        ensure_dual_asr_models(model_dir, parse_asr_language(lang),
+                               progress_cb=_on_progress)
+    elif spec["download"] == "asr_whisper_base_8lang":
+        # Multi-source, size+SHA256-pinned bundle (canonical csukuangfj split
+        # primary, compact GitHub release as fallback). Not an archive, so no
         # second extract stage.
         from utils.model_downloader import ensure_whisper_base_8lang
         ensure_whisper_base_8lang(model_dir, progress_cb=_on_progress,
@@ -1466,7 +1598,7 @@ def _warmup_adapter(adapter: ASRAdapter, model_name: str, device: str) -> None:
     """
     t0 = time.monotonic()
     try:
-        adapter.transcribe(_silence_wav(), default_asr_language() or 'zh-CN')
+        adapter.transcribe(_silence_wav(), default_asr_language())
     except Exception as error:  # noqa: BLE001
         log.warning("[asr] warmup of %s on %s failed: %s", model_name, device, error)
         return
@@ -2324,18 +2456,22 @@ class _ASRNode(Node):
 class VadSession:
     """Streaming VAD over raw PCM16 16 kHz mono chunks.
 
-    `process_chunk(pcm, ts)` feeds audio and returns a completed utterance
-    `(pcm_bytes, start_ts, end_ts)` at most once per call; `flush()` forces
-    out the tail on disconnect.
+    `process_chunk(pcm, ts)` feeds audio and returns every utterance completed
+    by that chunk, in order. `flush()` returns any remaining tail on disconnect.
     """
 
     def __init__(self, threshold: float = SPEECH_THRESH, silence_ms: int = 400,
-                 max_speech_s: float = VAD_MAX_SPEECH_S):
+                 max_speech_s: float = VAD_MAX_SPEECH_S,
+                 pre_roll_ms: int = 500):
         self._threshold = threshold
         self._silence_ms = int(silence_ms)
         self._max_speech_s = float(max_speech_s)
+        self._pre_roll_ms = max(0, int(pre_roll_ms))
         self._vad = None
         self._speech_start_ts = None
+        self._history = PcmHistory(
+            SAMPLE_RATE * max(1, int(round(self._max_speech_s + 1))))
+        self._completed = deque()
 
     def init(self) -> None:
         import sherpa_onnx
@@ -2364,8 +2500,7 @@ class VadSession:
                  f"(threshold={self._threshold}, silence_ms={self._silence_ms})")
 
     def _collect_pending(self, end_ts: float):
-        """Pop every completed segment the detector queued; last one wins."""
-        result = None
+        """Queue every completed segment, preserving all of them in order."""
         while self._vad is not None and not self._vad.empty():
             seg = self._vad.front
             self._vad.pop()
@@ -2373,32 +2508,47 @@ class VadSession:
             n = len(samples)
             if n == 0:
                 continue
-            pcm = struct.pack(f"<{n}h", *[int(max(-1.0, min(1.0, s)) * 32767)
-                                          for s in samples])
+            segment_pcm = struct.pack(
+                f"<{n}h", *[int(max(-1.0, min(1.0, s)) * 32767)
+                            for s in samples])
+            pre_pcm = self._history.pre_roll(
+                getattr(seg, "start", None), n,
+                int(SAMPLE_RATE * self._pre_roll_ms / 1000),
+                int(SAMPLE_RATE * self._silence_ms / 1000),
+            )
+            pcm = pre_pcm + segment_pcm
             start_ts = self._speech_start_ts if self._speech_start_ts is not None else end_ts
             self._speech_start_ts = None
-            result = (pcm, start_ts, end_ts)
-        return result
+            self._completed.append((pcm, start_ts, end_ts))
+
+    def _drain_completed(self):
+        items = list(self._completed)
+        self._completed.clear()
+        return items
 
     def process_chunk(self, pcm: bytes, now_ts: float):
         if self._vad is None or not pcm:
-            return None
+            return []
         n = len(pcm) // 2
         if n == 0:
-            return None
+            return []
+        pcm = pcm[:n * 2]
+        self._history.append(pcm)
         samples = struct.unpack(f"<{n}h", pcm[: n * 2])
         floats = [s / 32768.0 for s in samples]
         self._vad.accept_waveform(floats)
         if self._vad.is_speech_detected() and self._speech_start_ts is None:
             self._speech_start_ts = now_ts
-        return self._collect_pending(end_ts=now_ts)
+        self._collect_pending(end_ts=now_ts)
+        return self._drain_completed()
 
     def flush(self):
         if self._vad is None:
-            return None
+            return []
         import time as _time
         self._vad.flush()
-        return self._collect_pending(end_ts=_time.time())
+        self._collect_pending(end_ts=_time.time())
+        return self._drain_completed()
 
 
 # ── Plugin ────────────────────────────────────────────────────────────────────

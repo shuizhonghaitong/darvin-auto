@@ -92,6 +92,16 @@ def test_download_keys_resolve():
         if device == "gpu":
             assert key in model_downloader.SHERPA_GPU_BUNDLES, \
                 f"{model}/gpu download key {key!r} is not a SHERPA_GPU_BUNDLES entry"
+        elif key == "asr_dual_8lang":
+            for files in (model_downloader.SENSEVOICE_INT8_FILES,
+                          model_downloader.SILERO_VAD_FILES,
+                          model_downloader.WHISPER_SMALL_INT8_FILES):
+                assert files, f"dual route pin table for {model}/{device} is empty"
+                for filename, meta in files.items():
+                    assert meta["size"] > 0 and len(meta["sha256"]) == 64, \
+                        f"dual route pin incomplete: {filename}"
+            assert model_downloader.WHISPER_BASE_8LANG_SOURCES, \
+                "dual route has no pinned whisper-base fallback sources"
         elif key == model_downloader.WHISPER_BASE_8LANG_DOWNLOAD:
             sources = model_downloader.WHISPER_BASE_8LANG_SOURCES
             assert sources, "whisper-base-8lang sources table is empty"
@@ -105,6 +115,93 @@ def test_download_keys_resolve():
         else:
             assert key in model_downloader.MODELS, \
                 f"{model}/cpu download key {key!r} is not a MODELS entry"
+
+
+def test_dual_router_loads_exactly_one_pinned_model(monkeypatch):
+    """zh/en/ja/ko -> SenseVoice; empty/unknown/other -> Whisper-base."""
+    import gc
+    import weakref
+
+    made = []
+    calls = []
+
+    class _FakeAdapter:
+        def __init__(self, kind, *args, **kwargs):
+            self.kind = kind
+            made.append(kind)
+            calls.append((kind, args, kwargs))
+
+        def transcribe(self, wav_bytes, language):
+            return f"{self.kind}:{language}"
+
+    monkeypatch.setattr(
+        asr, "SherpaOnnxSenseVoiceAdapter",
+        lambda *args, **kwargs: _FakeAdapter("sensevoice", *args, **kwargs))
+    monkeypatch.setattr(
+        asr, "SherpaOnnxWhisperAdapter",
+        lambda *args, **kwargs: _FakeAdapter("whisper", *args, **kwargs))
+    monkeypatch.setattr(
+        "utils.model_downloader.ensure_dual_asr_models",
+        lambda *args, **kwargs: {})
+
+    router = asr.RoutedMultilingualAsrAdapter(
+        "/models/sherpa-onnx", language="zh-CN")
+    first_ref = weakref.ref(router._adapter)
+    assert router.active_model == "sensevoice-small"
+    assert made == ["sensevoice"]
+
+    assert router._selected("ja-JP") is first_ref()
+    assert made == ["sensevoice"], "same route must not reload the model"
+
+    # de/es/fr/ru/th and any tag outside the four SenseVoice languages build
+    # the replacement only after dropping the old child, and cap its
+    # recogniser cache at one.
+    assert router.transcribe(b"", "de-DE") == "whisper:de-DE"
+    assert router.active_model == "whisper-base-8lang"
+    assert made == ["sensevoice", "whisper"]
+    assert calls[-1][2]["language"] == "de"
+    assert calls[-1][2]["max_recognisers"] == 1
+    gc.collect()
+    assert first_ref() is None, "previous route was retained after a switch"
+
+    router._selected("ko-KR")
+    assert router.active_model == "sensevoice-small"
+    assert router.model_for_language("de-DE") == "whisper-base-8lang"
+    assert router.model_for_language(None) == "whisper-base-8lang"
+
+    # An instance with no ASR_LANGUAGE hint must start on Whisper, never on
+    # SenseVoice merely because the parser returned None.
+    monkeypatch.delenv(asr.ASR_LANGUAGE_ENV, raising=False)
+    auto_router = asr.RoutedMultilingualAsrAdapter(
+        "/models/sherpa-onnx", language=None)
+    assert auto_router.active_model == "whisper-base-8lang"
+
+
+def test_whisper_evicts_before_loading_replacement(monkeypatch):
+    """A language switch must not keep the old ORT session alive during load."""
+    import threading
+    from collections import OrderedDict
+
+    adapter = object.__new__(asr.SherpaOnnxWhisperAdapter)
+    adapter._encoder = "encoder.onnx"
+    adapter._decoder = "decoder.onnx"
+    adapter._tokens = "tokens.txt"
+    adapter._provider = "cpu"
+    adapter._num_threads = 1
+    adapter._lock = threading.Lock()
+    adapter._max_recognisers = 1
+    adapter._cache = OrderedDict([("de", "old-recogniser")])
+
+    def _from_whisper(**kwargs):
+        assert not adapter._cache, "new recogniser loaded before old one was evicted"
+        return f"new-{kwargs['language']}"
+
+    monkeypatch.setattr(
+        sys.modules["sherpa_onnx"], "OfflineRecognizer",
+        types.SimpleNamespace(from_whisper=_from_whisper), raising=False)
+
+    assert adapter._get_recognizer("th") == "new-th"
+    assert list(adapter._cache) == ["th"]
 
 
 def test_model_dirs_are_unique():

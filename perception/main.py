@@ -556,6 +556,16 @@ def make_handler():
             if rid is None:
                 self.send_response(202); self.end_headers(); return
 
+            # The HTTP listener starts before the model bundle so probes
+            # immediately observe /ready=503. Tool discovery/calls must not
+            # race that load and dereference None (or advertise half a bundle).
+            if _bundle is None and method in ("tools/list", "tools/call"):
+                self._send(503, json.dumps({
+                    "jsonrpc": "2.0", "id": rid,
+                    "error": {"code": -32001,
+                              "message": "service not ready: models are loading"}}))
+                return
+
             def ok(result):
                 self._send(200, json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}))
 
@@ -626,6 +636,18 @@ _ws_adapter_lock = threading.Lock()
 
 def _get_shared_asr_adapter(cfg: dict):
     from plugins.asr import _build_asr_adapter
+    # The bundle's ASR plugin has already loaded and warmed exactly one routed
+    # adapter. Building a second one here doubles resident ORT sessions (two
+    # 250-450 MB recognisers) and defeats the one-model-per-instance memory
+    # invariant. Only use the fallback cache before the bundle is published.
+    bundle = _bundle
+    if bundle is not None:
+        for plugin in getattr(bundle, "_plugins", ()):
+            if getattr(plugin, "PREFIX", "") != "asr":
+                continue
+            adapter = getattr(plugin, "_adapter", None)
+            if adapter is not None:
+                return adapter
     key = (str(cfg.get("asr_model") or ""), str(cfg.get("device") or ""))
     with _ws_adapter_lock:
         adapter = _ws_adapter_cache.get(key)
@@ -695,15 +717,12 @@ async def _ws_asr_handler(websocket):
     try:
         async for msg in websocket:
             if isinstance(msg, bytes):
-                result = session.process_chunk(msg, __import__('time').time())
-                if result:
-                    utterance, _, _ = result
+                for utterance, _, _ in session.process_chunk(
+                        msg, __import__('time').time()):
                     await _transcribe_and_send(utterance)
             elif isinstance(msg, str):
                 if msg == 'flush':
-                    result = session.flush() if hasattr(session, 'flush') else None
-                    if result:
-                        utterance = result[0] if isinstance(result, tuple) else result
+                    for utterance, _, _ in session.flush():
                         await _transcribe_and_send(utterance)
     except websockets.exceptions.ConnectionClosed:
         pass
@@ -821,7 +840,6 @@ def main():
 
     rclpy.init()
     executor = rclpy.executors.MultiThreadedExecutor()
-    _bundle  = PerceptionBundle(cfg, executor)
 
     def _spin():
         """Spin the executor, surviving a single entity's teardown race.
@@ -855,15 +873,35 @@ def main():
                               "ROS callbacks were interrupted")
                 time.sleep(1.0)
 
-    threading.Thread(target=_spin, daemon=True, name="perception_spin").start()
+    def _load_bundle_then_start():
+        """Construct plugins/model sessions away from the HTTP listener thread.
 
-    # Start WebSocket ASR server in a separate thread
-    threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True, name="ws_asr").start()
+        Bundle construction includes the ASR model load and its warm-up, which
+        is the long pole on a cold Orin. Keeping it here means /ready answers
+        503 from the first second instead of the port refusing connections.
+        Only after the whole bundle succeeds do we publish it and start the
+        runtime consumers (ROS spin, WebSocket ASR, registration).
+        """
+        global _bundle
+        try:
+            bundle = PerceptionBundle(cfg, executor)
+        except Exception:
+            log.exception("perception bundle initialisation failed; "
+                          "/ready will remain 503")
+            return
+        _bundle = bundle
+        log.info("perception bundle loaded; starting spin/WS/registration")
+        threading.Thread(target=_spin, daemon=True,
+                         name="perception_spin").start()
+        threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True,
+                         name="ws_asr").start()
+        _start_registration(mcp_port, "Perception Stack", "perception")
 
-    _start_registration(mcp_port, "Perception Stack", "perception")
-
+    # Bind/listen before loading weights. A concurrent /ready probe therefore
+    # gets an explicit 503 JSON body rather than ECONNREFUSED, and MCP tool
+    # methods return 503 until the bundle is publishable.
     server = ThreadingHTTPServer(("", mcp_port), make_handler())
-    log.info(f"MCP server → http://0.0.0.0:{mcp_port}")
+    log.info(f"MCP server → http://0.0.0.0:{mcp_port} (models loading)")
 
     def _shutdown(signum, frame):
         log.info(f"signal {signum}, shutting down")
@@ -871,11 +909,14 @@ def main():
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    threading.Thread(target=_load_bundle_then_start, daemon=True,
+                     name="perception_load").start()
 
     try:
         server.serve_forever()
     finally:
-        _bundle.shutdown()
+        if _bundle is not None:
+            _bundle.shutdown()
         executor.shutdown()
         rclpy.shutdown()
 

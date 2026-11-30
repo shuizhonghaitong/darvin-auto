@@ -585,8 +585,23 @@ WORKDIR /work
 COPY perception/main.py    /work/main.py
 COPY perception/plugins/   /work/plugins/
 COPY perception/utils/     /work/utils/
+COPY perception/tools/fetch_baked_asr_models.py /work/tools/fetch_baked_asr_models.py
 COPY perception/config.yaml /work/config.yaml
 COPY perception/deploy/    /deploy/
+
+# ── Bake ASR weights at build time ─────────────────────────────────────────────
+# The judge Orin may have no route to GitHub/Hugging Face. Fetch every weight
+# the dual route can use here, verify each against the size/SHA256 pins in
+# utils/model_downloader.py, and commit the bytes to this immutable layer.
+# The runtime is switched offline immediately afterwards: a missing/corrupt
+# file then fails readiness with an explicit error instead of timing out on a
+# download. Weights stay outside git; only this fetcher is in the repository.
+RUN cd /work && python3 tools/fetch_baked_asr_models.py --dest /models/sherpa-onnx
+
+# Strict runtime contract: model_downloader refuses probes, redirects and
+# downloads under this flag. /ready remains 503 until the selected model has
+# passed its baked-file verification and loaded in memory.
+ENV PHANTHY_OFFLINE=1
 
 # ── Thai frontend self-check, on the real interpreter ──────────────────────────
 # Runs the frontend that was just copied in, on the Python this image actually

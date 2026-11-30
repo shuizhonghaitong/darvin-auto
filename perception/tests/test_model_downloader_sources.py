@@ -182,3 +182,41 @@ def test_verification_is_what_makes_several_sources_safe(tmp_path, monkeypatch):
     # Both were tried, and neither was accepted.
     assert len(attempted) == 2
     assert not (tmp_path / "a.bin").exists()
+
+
+# ── strict offline contract ──────────────────────────────────────────────────
+
+def test_offline_missing_dual_route_fails_before_touching_network(
+        tmp_path, monkeypatch):
+    """A missing baked file is a loud readiness failure, never a late download."""
+    monkeypatch.setenv("PHANTHY_OFFLINE", "1")
+    touched = []
+
+    def _network(*args, **kwargs):
+        touched.append((args, kwargs))
+        raise AssertionError("network access attempted in offline mode")
+
+    monkeypatch.setattr(md, "urlopen", _network)
+    monkeypatch.setattr(md, "urlretrieve", _network)
+    monkeypatch.setattr(md, "_probe_source", _network)
+
+    missing = tmp_path / "not-baked"
+    with pytest.raises(RuntimeError, match="PHANTHY_OFFLINE=1"):
+        md.ensure_dual_asr_models(str(missing), "de-DE")
+    assert touched == []
+    assert not missing.exists()
+
+
+def test_offline_sensevoice_rejects_a_corrupt_baked_file(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("PHANTHY_OFFLINE", "1")
+    model_dir = tmp_path / "sensevoice"
+    model_dir.mkdir()
+    for filename, meta in md.SENSEVOICE_INT8_FILES.items():
+        with (model_dir / filename).open("wb") as fh:
+            fh.truncate(meta["size"])
+    monkeypatch.setattr(md, "urlopen", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("network access attempted in offline mode")))
+
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        md.ensure_sensevoice_int8(str(model_dir))

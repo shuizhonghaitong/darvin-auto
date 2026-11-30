@@ -31,14 +31,21 @@ plugins:
 
   asr:
     enabled: true
-    # darvin subnet 312 (jp5,6): Whisper base multilingual is the default —
-    # it natively covers all eight board languages (de/en/es/fr/ja/ru/th/zh),
-    # while sensevoice-small only covers zh/en/ja/ko/yue (the root cause of
-    # the 30.85 baseline losing de/es/fr/ru/th). Compact int8 re-quantisation:
-    # 74 M params, ~60 MB on disk (under the 100 M size monitor), cpu on both
-    # JetPack lines. The instance language comes from the ASR_LANGUAGE env
-    # (de-DE -> de ...); the WS config frame's `language` overrides per case.
-    asr_model: whisper-base-8lang   # whisper-base-8lang | x-asr-zh-en | parakeet-en | sensevoice-small
+    # darvin subnet 312 (jp5,6): route by language instead of asking one model
+    # to be best at all eight. zh/en/ja/ko go to SenseVoice-small int8
+    # (use_itn=True); de/es/fr/ru/th and unknown/auto go to canonical Whisper-base
+    # int8. Exactly one child recogniser is resident per container; a route
+    # switch drops the old child before loading the next.
+    #
+    # Measured on /workspace/eval_audio: 84.41% mean (1-CER proxy) vs 69.84%
+    # for r1, with SenseVoice fixing zh/ja and Whisper-base lifting th. All
+    # weights are baked at build time and PHANTHY_OFFLINE=1 forbids runtime
+    # network access. The instance language comes from ASR_LANGUAGE
+    # (de-DE -> de ...); the WS config frame's language overrides per case.
+    # Whisper-small int8 measured 926 MiB single-session RSS (>900 MiB), so the
+    # canonical Whisper-base route is selected; small remains baked for a
+    # future opt-in route without a rebuild.
+    asr_model: dual-asr-8lang   # dual-asr-8lang | whisper-base-8lang | x-asr-zh-en | parakeet-en | sensevoice-small
     # cpu | gpu — which weights get loaded is per (model, device) in
     # plugins/asr.py ASR_MODELS. gpu needs the CUDA sherpa-onnx wheel (jetson
     # jp5.11 only) and is only offered for models where it was benchmarked and
