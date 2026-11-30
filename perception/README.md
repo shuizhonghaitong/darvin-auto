@@ -1476,6 +1476,12 @@ R2 replaced the previous `sensevoice-small` + HPF100 default with
 `config.yaml` ships `asr_model: paraformer-zh`, `frontend.enabled: false` and
 `vad.threshold: 0.35`. The model and all baked files are pinned by size + SHA256
 in `utils/bake_asr_models.py`; `SenseVoice-small` int8 remains baked as rollback.
+Paraformer's two files are fetched directly from mainland-reachable mirrors in
+the order `hf-mirror.com` → ModelScope `master` → ModelScope pinned revision;
+GitHub is not a build dependency. Each mirror gets three attempts with
+exponential backoff, interrupted transfers resume from `.part` with HTTP Range,
+and the existing size/SHA256 pin still decides acceptance. SenseVoice, Silero
+VAD and GT-CRN are served from the Beijing COS base passed to the bake script.
 
 The objective panel used 72 unique AISHELL-1 utterances from four speakers ×
 four conditions (clean, fan@5 dB, white@5 dB, reverb+fan@5 dB) = 288 clips, with

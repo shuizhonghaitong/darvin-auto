@@ -8,9 +8,9 @@ the build machine's link times out and the container exits 1. So every weight
 the ASR card needs is downloaded here, at `docker build` time, into a fixed
 image-internal directory, and the runtime only ever loads from disk.
 
-The artefacts and URLs are *exactly* the ones `utils/model_downloader.py` fetches
-at runtime, so what is baked is byte-for-byte what the card would otherwise
-download. R2 ships Paraformer-zh int8 as the default; SenseVoice-small int8 is
+The artefacts are byte-for-byte the weights `utils/model_downloader.py` names at
+runtime; only the transport URLs differ (mainland mirrors here). R2 ships
+Paraformer-zh int8 as the default; SenseVoice-small int8 is
 kept baked as the rollback path:
 
     sherpa-onnx/paraformer-zh/{model.int8.onnx,tokens.txt}
@@ -18,28 +18,45 @@ kept baked as the rollback path:
     sherpa-onnx/vad/silero_vad.onnx
     sherpa-onnx/denoise/gtcrn_simple.onnx   (optional GT-CRN, default-off)
 
-Every archive and every extracted weight is pinned by byte size and SHA256. A
+Every download and every extracted weight is pinned by byte size and SHA256. A
 truncated transfer, a CDN substitution or an upstream re-release fails the
 image build here instead of surfacing as an empty transcript on a robot.
 
+The Paraformer files use mainland-reachable mirrors, never the GitHub release
+URL. Each mirror gets three attempts with exponential backoff; an interrupted
+transfer resumes from its `.part` file with an HTTP Range request.
+
 Usage:  python3 bake_asr_models.py <cos_base_url> <models_root>
-        PARAFORMER_ARCHIVE_URL=<url> overrides the GitHub release URL.
 """
 import hashlib
 import os
 import shutil
 import sys
-import tarfile
+import time
 import urllib.request
 import zipfile
 
-PARAFORMER_ARCHIVE_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
-    "sherpa-onnx-paraformer-zh-int8-2025-10-07.tar.bz2"
+PARAFORMER_MIRRORS = (
+    (
+        "hf-mirror",
+        "https://hf-mirror.com/csukuangfj/"
+        "sherpa-onnx-paraformer-zh-int8-2025-10-07/resolve/main",
+    ),
+    (
+        "modelscope",
+        "https://www.modelscope.cn/models/liaowenbin/"
+        "sherpa-onnx-paraformer-zh-int8/resolve/master",
+    ),
+    (
+        "modelscope-pinned",
+        "https://www.modelscope.cn/models/liaowenbin/"
+        "sherpa-onnx-paraformer-zh-int8/resolve/"
+        "1dabb20ce31ab545214e60a7fb9d6f1db1b726d2",
+    ),
 )
-PARAFORMER_MEMBER_ROOT = "sherpa-onnx-paraformer-zh-int8-2025-10-07"
-PARAFORMER_ARCHIVE_BYTES = 228262632
-PARAFORMER_ARCHIVE_SHA256 = "a071ee5419e14adb34d7f970ab98105a45e6608018b168f023ca2e4810744abe"
+PARAFORMER_RETRIES = 3
+PARAFORMER_RETRY_DELAY = 2.0
+USER_AGENT = "phanthy-bake-asr/1.0"
 PARAFORMER_MODEL_BYTES = 238429929
 PARAFORMER_MODEL_SHA256 = "53813ee1d41722cc6370a571c887e6d0b391d25b8312cf714a31af85ea603812"
 PARAFORMER_TOKENS_BYTES = 75756
@@ -77,17 +94,61 @@ def _verify(path: str, size: int, sha256: str, label: str) -> None:
             f"[bake] {label}: sha256 mismatch: expected {sha256}, got {actual_sha}")
 
 
-def _get(url: str, dst: str, size: int, sha256: str, label: str) -> None:
-    tmp = dst + ".part"
-    try:
-        with urllib.request.urlopen(url, timeout=600) as resp, open(tmp, "wb") as out:
+def _paraformer_urls(filename: str) -> tuple[str, ...]:
+    return tuple(f"{base}/{filename}" for _, base in PARAFORMER_MIRRORS)
+
+
+def _download_file(url: str, tmp: str, size: int) -> None:
+    offset = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    if offset > size:
+        os.unlink(tmp)
+        offset = 0
+    if offset == size:
+        return
+
+    headers = {"User-Agent": USER_AGENT}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=600) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        append = bool(offset and status == 206)
+        with open(tmp, "ab" if append else "wb") as out:
             shutil.copyfileobj(resp, out, 1 << 20)
-        _verify(tmp, size, sha256, label)
-        os.replace(tmp, dst)
-    finally:
-        if os.path.exists(tmp):
+
+
+def _get(urls, dst: str, size: int, sha256: str, label: str) -> None:
+    if isinstance(urls, str):
+        urls = (urls,)
+    urls = tuple(urls)
+    tmp = dst + ".part"
+    last_error = None
+    for source_index, url in enumerate(urls):
+        if source_index and os.path.exists(tmp):
             os.unlink(tmp)
-    print(f"[bake] fetched {label} -> {dst} ({os.path.getsize(dst)} bytes)")
+        for attempt in range(1, PARAFORMER_RETRIES + 1):
+            try:
+                _download_file(url, tmp, size)
+                _verify(tmp, size, sha256, label)
+                os.replace(tmp, dst)
+                print(f"[bake] fetched {label} -> {dst} ({os.path.getsize(dst)} bytes)")
+                return
+            except Exception as error:
+                last_error = error
+                if os.path.exists(tmp) and os.path.getsize(tmp) >= size:
+                    os.unlink(tmp)
+                print(
+                    f"[bake] {label}: {url} attempt {attempt}/"
+                    f"{PARAFORMER_RETRIES} failed: {error}", flush=True)
+                if attempt < PARAFORMER_RETRIES:
+                    delay = PARAFORMER_RETRY_DELAY * (2 ** (attempt - 1))
+                    print(f"[bake] retrying {label} in {delay:.0f}s", flush=True)
+                    time.sleep(delay)
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise RuntimeError(
+        f"[bake] {label}: all mirrors failed: {urls}; last error: {last_error}"
+    ) from last_error
 
 
 def _extract_sensevoice(archive: str, sv_dir: str) -> None:
@@ -118,26 +179,6 @@ def _extract_sensevoice(archive: str, sv_dir: str) -> None:
             f"[bake] SenseVoice archive missing {sorted(missing)}")
 
 
-def _extract_tar_member(tar_path: str, member_name: str, dst: str,
-                        size: int, sha256: str, label: str) -> None:
-    """Extract exactly one named member, never its path or any sibling."""
-    with tarfile.open(tar_path, "r:bz2") as tf:
-        try:
-            member = tf.getmember(member_name)
-        except KeyError as error:
-            raise RuntimeError(
-                f"[bake] {label}: archive has no member {member_name!r}") from error
-        if not member.isfile():
-            raise RuntimeError(f"[bake] {label}: {member_name!r} is not a file")
-        src = tf.extractfile(member)
-        if src is None:
-            raise RuntimeError(f"[bake] {label}: cannot read {member_name!r}")
-        with src, open(dst, "wb") as out:
-            shutil.copyfileobj(src, out, 1 << 20)
-    _verify(dst, size, sha256, label)
-    print(f"[bake] extracted + verified {label}")
-
-
 def main() -> None:
     cos_base, root = sys.argv[1], sys.argv[2]
     paraformer_dir = os.path.join(root, "sherpa-onnx", "paraformer-zh")
@@ -148,21 +189,14 @@ def main() -> None:
         os.makedirs(d, exist_ok=True)
 
     # R2 default: Mandarin Paraformer-zh int8 (sherpa-onnx official export).
-    paraformer_archive = os.path.join(root, "_paraformer.tar.bz2")
-    paraformer_url = os.environ.get("PARAFORMER_ARCHIVE_URL", PARAFORMER_ARCHIVE_URL)
-    _get(paraformer_url, paraformer_archive, PARAFORMER_ARCHIVE_BYTES,
-         PARAFORMER_ARCHIVE_SHA256, "Paraformer-zh int8 archive")
-    _extract_tar_member(
-        paraformer_archive,
-        f"{PARAFORMER_MEMBER_ROOT}/model.int8.onnx",
+    _get(
+        _paraformer_urls("model.int8.onnx"),
         os.path.join(paraformer_dir, "model.int8.onnx"),
         PARAFORMER_MODEL_BYTES, PARAFORMER_MODEL_SHA256, "Paraformer model.int8.onnx")
-    _extract_tar_member(
-        paraformer_archive,
-        f"{PARAFORMER_MEMBER_ROOT}/tokens.txt",
+    _get(
+        _paraformer_urls("tokens.txt"),
         os.path.join(paraformer_dir, "tokens.txt"),
         PARAFORMER_TOKENS_BYTES, PARAFORMER_TOKENS_SHA256, "Paraformer tokens.txt")
-    os.unlink(paraformer_archive)  # keep the ~218 MB staging archive out of the layer
 
     # Rollback: SenseVoice-small int8, still baked so a card can switch back
     # without a rebuild and without any runtime fetch.

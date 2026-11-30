@@ -89,9 +89,10 @@ MODELS = {
         "check_file": "tokens.txt",
     },
     # R2 Mandarin winner. The runtime path only exists for an online dev host;
-    # the Jetson image bakes this exact archive at build time and PHANTHY_OFFLINE
-    # turns a missing copy into OfflineModelMissingError. The archive's SHA256 and
-    # the two extracted file hashes are pinned in utils/bake_asr_models.py.
+    # the Jetson image bakes these exact extracted files at build time from
+    # mainland mirrors and PHANTHY_OFFLINE turns a missing copy into
+    # OfflineModelMissingError. Both file hashes are pinned in
+    # utils/bake_asr_models.py.
     "asr_paraformer": {
         "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
                "sherpa-onnx-paraformer-zh-int8-2025-10-07.tar.bz2",
