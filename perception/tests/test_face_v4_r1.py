@@ -234,41 +234,58 @@ def test_zip_member_cannot_escape_the_model_directory(tmp_path):
         )
 
 
-def test_selected_bundle_wires_detector_and_zip_progress_together(
+def test_selected_bundle_wires_detector_and_recogniser_together(
     tmp_path, monkeypatch
 ):
-    seen = {}
+    calls = []
     progress = lambda *_args: None
     monkeypatch.setattr(md, "require_models_subpath", lambda path: str(path))
 
-    def fake_bundle(name, model_dir, base, files, progress_cb=None):
-        seen["bundle"] = (name, model_dir, base, sorted(files), progress_cb)
+    def fake_bundle(name, model_dir, base, files, progress_cb=None,
+                    probe_sources=True):
+        calls.append({
+            "name": name, "model_dir": model_dir, "base": base,
+            "files": files, "progress_cb": progress_cb,
+            "probe_sources": probe_sources,
+        })
         return {next(iter(files)): str(tmp_path / next(iter(files)))}
 
-    def fake_member(name, model_dir, url, archive, member, metadata,
-                    progress_cb=None):
-        seen["member"] = (name, url, archive, member, metadata, progress_cb)
-        return str(tmp_path / member)
-
     monkeypatch.setattr(md, "ensure_verified_bundle", fake_bundle)
-    monkeypatch.setattr(md, "ensure_verified_zip_member", fake_member)
 
     paths = md.ensure_face_model(str(tmp_path), bundle="scrfd25g_w600k_r50",
                                  progress_cb=progress)
 
-    assert seen["bundle"][0:4] == (
-        "scrfd25g_w600k_r50", str(tmp_path),
-        md.FACE_SCRFD25G_W600K_R50_BASE, ["scrfd_2.5g_bnkps.onnx"],
-    )
-    assert seen["bundle"][4] is progress
-    assert seen["member"][0:2] == (
-        "scrfd25g_w600k_r50", md.FACE_BUFFALO_L_ARCHIVE["url"],
-    )
-    assert seen["member"][3:5] == (
-        "w600k_r50.onnx", md.FACE_SCRFD25G_W600K_R50_FILES["w600k_r50.onnx"],
-    )
-    assert seen["member"][5] is progress
+    assert len(calls) == 2
+    detector, recogniser = calls
+    assert detector["name"] == "scrfd25g_w600k_r50"
+    assert detector["model_dir"] == str(tmp_path)
+    assert detector["base"] == md.FACE_SCRFD25G_W600K_R50_BASE
+    assert detector["files"] == {
+        "scrfd_2.5g_bnkps.onnx":
+            md.FACE_SCRFD25G_W600K_R50_FILES["scrfd_2.5g_bnkps.onnx"],
+    }
+    assert detector["progress_cb"] is progress
+    assert detector["probe_sources"] is False
+    assert recogniser["base"] == md.FACE_W600K_R50_SOURCES
+    assert recogniser["files"] == {
+        "w600k_r50.onnx":
+            md.FACE_SCRFD25G_W600K_R50_FILES["w600k_r50.onnx"],
+    }
+    assert recogniser["progress_cb"] is progress
+    assert recogniser["probe_sources"] is False
     assert set(paths) == {"scrfd_2.5g_bnkps.onnx", "w600k_r50.onnx"}
+
+
+def test_face_prefetch_sources_have_no_github_dependency():
+    detector_sources = md.FACE_SCRFD25G_W600K_R50_BASE
+    recogniser_sources = md.FACE_W600K_R50_SOURCES
+
+    for source in [*detector_sources, *recogniser_sources]:
+        assert "github.com" not in source
+    assert any("myqcloud.com" in source for source in detector_sources)
+    assert any("hf-mirror.com" in source for source in detector_sources)
+    assert recogniser_sources[0].startswith("https://hf-mirror.com/")
+    assert recogniser_sources[1].startswith("https://www.modelscope.cn/")
 
 
 def test_prefetch_tool_refuses_to_run_when_offline_is_inherited():
@@ -377,14 +394,10 @@ def test_face_loader_admits_the_allowlisted_baked_root(tmp_path, monkeypatch):
     monkeypatch.setattr(md, "FACE_BAKED_MODELS_ROOT", str(baked))
     monkeypatch.setattr(
         md, "ensure_verified_bundle",
-        lambda name, directory, base, files, progress_cb=None: {
+        lambda name, directory, base, files, progress_cb=None,
+        probe_sources=True: {
             filename: str(Path(directory) / filename) for filename in files
         },
-    )
-    monkeypatch.setattr(
-        md, "ensure_verified_zip_member",
-        lambda name, directory, url, archive, member, metadata, progress_cb=None:
-            str(Path(directory) / member),
     )
 
     paths = md.ensure_face_model(str(model_dir), bundle="scrfd25g_w600k_r50")

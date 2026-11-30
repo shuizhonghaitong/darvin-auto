@@ -8,10 +8,11 @@ Run at **image build time**, not on a robot:
 
 The B-255 face deployment ships SCRFD-2.5G-BNKPS for detection and
 InsightFace's ArcFace-R50 (`w600k_r50.onnx`, from buffalo_l) for recognition,
-with horizontal-flip TTA. The recogniser is only published inside a 289 MB ZIP,
-so `utils.model_downloader.ensure_verified_zip_member` fetches that archive,
-checks the archive's own size and SHA256, extracts the one member, and then
-checks the member's size and SHA256 before installing it.
+with horizontal-flip TTA. The recogniser is fetched as a single file from
+domestic mirrors (hf-mirror.com first, then modelscope.cn), not from the
+upstream release ZIP. This is deliberate: Orin machine 6 cannot reach
+github.com, and the build must not fail there. Every mirror is checked against
+the same pinned size and SHA256 before its bytes are installed.
 
 Everything is pinned in `utils/model_downloader.py`; this script is deliberately
 just the orchestration plus a final independent verification and cleanup. The
@@ -43,7 +44,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from utils.model_downloader import (  # noqa: E402
     FACE_BAKED_MODELS_ROOT,
-    FACE_BUFFALO_L_ARCHIVE,
     FACE_SCRFD25G_W600K_R50_FILES,
     ensure_face_model,
 )
@@ -81,12 +81,11 @@ def _cleanup() -> None:
         os.unlink(lock)
     except FileNotFoundError:
         pass
-    archive_name = FACE_BUFFALO_L_ARCHIVE["filename"]
     for name in os.listdir(DEST):
         path = os.path.join(DEST, name)
         if name.startswith(f".{BUNDLE}-") and os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
-        elif name == archive_name or name.endswith(".zip.part"):
+        elif name == "buffalo_l.zip" or name.endswith(".zip.part"):
             try:
                 os.unlink(path)
             except FileNotFoundError:

@@ -158,6 +158,34 @@ def test_a_single_string_still_works(tmp_path, fetches):
     assert len(fetches) == 1
 
 
+def test_face_recogniser_falls_back_from_hf_mirror_to_modelscope(
+    tmp_path, monkeypatch
+):
+    """The face build uses a declared priority list, not the fastest probe.
+
+    hf-mirror is the primary source. If its full transfer fails after its
+    retries, modelscope must still be tried rather than having been dropped
+    because the probe was slow or failed.
+    """
+    attempted = []
+
+    def _fetch(name, url, destination, metadata, **kwargs):
+        attempted.append(url)
+        if "hf-mirror.com" in url:
+            raise OSError("RemoteDisconnected")
+        pathlib.Path(destination).write_bytes(b"x")
+
+    monkeypatch.setattr(md, "_fetch_pinned_file", _fetch)
+
+    md._download_verified_bundle(
+        "scrfd25g_w600k_r50", md.FACE_W600K_R50_SOURCES, str(tmp_path),
+        {"w600k_r50.onnx": {"size": 1, "sha256": "x"}}, probe_sources=False)
+
+    assert "hf-mirror.com" in attempted[0]
+    assert "modelscope.cn" in attempted[1]
+    assert (tmp_path / "w600k_r50.onnx").exists()
+
+
 def test_verification_is_what_makes_several_sources_safe(tmp_path, monkeypatch):
     """A second host cannot smuggle in a different file, only serve it faster.
 

@@ -593,8 +593,10 @@ COPY perception/tools/prefetch_face_models.py /work/tools/prefetch_face_models.p
 # The B-255 face stack ships SCRFD-2.5G-BNKPS detection plus InsightFace's
 # ArcFace-R50 (`w600k_r50.onnx` from buffalo_l) with horizontal-flip TTA. Both
 # pins live in utils/model_downloader.py: the detector is a single 3.3 MB file,
-# while the recogniser is published only inside a 289 MB buffalo_l.zip, so the
-# downloader verifies the archive then extracts and verifies that one member.
+# and the recogniser is fetched directly from domestic mirrors (hf-mirror.com,
+# then modelscope.cn) rather than the upstream GitHub release, which Orin
+# machine 6 cannot reach. Each source is tried in order and verified by size
+# and SHA256 before it is accepted.
 # The install root is /opt/phanthy-motus/face-models, deliberately outside
 # /models: deploy/service.yml bind-mounts a host directory over /models, which
 # would mask build-baked weights. Only the writable roster stays on /models.
@@ -607,7 +609,7 @@ COPY perception/tools/prefetch_face_models.py /work/tools/prefetch_face_models.p
 #
 # Build cache: this sits after the source COPY because it imports
 # utils/model_downloader.py. It runs only when that source or the Dockerfile
-# changes; the 289 MB fetch is not repeated for unrelated edits above it.
+# changes; the 174 MB fetch is not repeated for unrelated edits above it.
 RUN cd /work && python3 tools/prefetch_face_models.py
 
 # PHANTHY_OFFLINE: never open a socket for weights at runtime.

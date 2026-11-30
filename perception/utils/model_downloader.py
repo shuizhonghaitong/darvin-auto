@@ -25,6 +25,18 @@ log = logging.getLogger(__name__)
 COS_BASE = "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public"
 
 
+def _env_sources(name: str, defaults: list[str]) -> list[str]:
+    """Read an ordered mirror list from the environment, or use the defaults.
+
+    Comma-separated so one variable can carry the whole fallback chain. Empty
+    entries are ignored rather than turned into a malformed base URL.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return list(defaults)
+    return [source.strip() for source in raw.split(",") if source.strip()]
+
+
 def _notify_stage(name: str, stage_cb, stage: str) -> None:
     """Tell the caller which wait it is now in: "download" or "extract".
 
@@ -365,7 +377,8 @@ def _offline_bundle_error(name: str, model_dir: str, files: dict) -> RuntimeErro
 
 
 def ensure_verified_bundle(
-    name: str, model_dir: str, base_url, files: dict, progress_cb=None
+    name: str, model_dir: str, base_url, files: dict, progress_cb=None,
+    probe_sources: bool = True,
 ) -> dict[str, str]:
     """Ensure a size/SHA256-pinned bundle is present and valid in model_dir.
 
@@ -377,7 +390,10 @@ def ensure_verified_bundle(
     sources** to choose between — see the multi-source note above. A source is
     a base URL or a template containing `{file}`. They are probed once per
     bundle and tried fastest-first, falling through on failure; the pinned
-    size and SHA256 are what make that safe.
+    size and SHA256 are what make that safe. `probe_sources=False` keeps the
+    caller's order instead, which is what the face build uses: its mirrors are
+    a priority list, and a source that probes slowly must not be dropped from
+    the fallback chain.
     """
     paths = {
         filename: os.path.join(model_dir, filename) for filename in files
@@ -404,7 +420,8 @@ def ensure_verified_bundle(
                 log.info(f"[model_downloader] {name}: verified by another instance")
                 return paths
             _download_verified_bundle(name, base_url, model_dir, files,
-                                      progress_cb=progress_cb)
+                                      progress_cb=progress_cb,
+                                      probe_sources=probe_sources)
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -525,7 +542,11 @@ def _fetch_pinned_file(
             if os.path.exists(destination):
                 os.unlink(destination)
             if attempt < 3:
-                time.sleep(3)
+                delay = 3 * (2 ** (attempt - 1))
+                log.info(
+                    f"[model_downloader] {name}: retrying {label} in {delay}s"
+                )
+                time.sleep(delay)
     raise RuntimeError(
         f"[model_downloader] {name}: failed to download {label}"
     ) from last_error
@@ -622,7 +643,8 @@ def _order_sources(name: str, sources: list, files: dict) -> list:
 
 
 def _download_verified_bundle(
-    name: str, base_url: str, model_dir: str, files: dict, progress_cb=None
+    name: str, base_url: str, model_dir: str, files: dict, progress_cb=None,
+    probe_sources: bool = True,
 ) -> None:
     """Download and verify a multi-file model before replacing its destination.
 
@@ -631,7 +653,10 @@ def _download_verified_bundle(
     0-100% rather than jumping back to 0% for the second file.
     """
     sources = base_url if isinstance(base_url, (list, tuple)) else [base_url]
-    sources = _order_sources(name, list(sources), files)
+    sources = (
+        _order_sources(name, list(sources), files)
+        if probe_sources else list(sources)
+    )
 
     os.makedirs(model_dir, exist_ok=True)
     total_bytes = sum(int(m.get("size") or 0) for m in files.values())
@@ -922,36 +947,44 @@ FACE_SCRFD25G_FILES = {
 
 # SCRFD-2.5G-BNKPS + InsightFace ArcFace-R50 (Glint360K), the accuracy-first pair
 # shipped by this image. The detector is the same already-pinned SCRFD-2.5G above.
-# The recogniser is `w600k_r50.onnx` from InsightFace's buffalo_l pack, which is
-# only published inside a 289 MB ZIP: pinning that archive and extracting this one
-# member is what keeps the image from carrying the pack's five unused networks.
-FACE_SCRFD25G_W600K_R50_BASE = os.environ.get(
+# The recogniser is `w600k_r50.onnx` from InsightFace's buffalo_l pack, fetched as
+# a single file instead of the 289 MB ZIP so the build never needs the pack's five
+# unused networks.
+#
+# Orin machine 6 has no route to github.com, where insightface publishes the
+# buffalo_l release. Both defaults below are domestic, direct-download mirrors,
+# in fallback order; the build-time prefetch must not emit a github.com request.
+# Every mirror is pinned by the same size/SHA256 before its bytes are accepted.
+FACE_SCRFD25G_W600K_R50_BASE = _env_sources(
     "FACE_SCRFD25G_W600K_R50_MODEL_BASE_URL",
-    f"{COS_BASE}/face/scrfd25g_edgeface_s",
+    [
+        f"{COS_BASE}/face/scrfd25g_edgeface_s",
+        "https://hf-mirror.com/hsuyabc/scrfd_2.5g_bnkps.onnx/resolve/main",
+    ],
+)
+FACE_W600K_R50_SOURCES = _env_sources(
+    "FACE_W600K_R50_MODEL_SOURCES",
+    [
+        "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l/{file}",
+        "https://www.modelscope.cn/api/v1/models/deepghs/insightface/repo?Revision=master&FilePath=buffalo_l%2F{file}",
+    ],
 )
 # Build-baked face weights live outside `/models` because deploy/service.yml mounts
 # the host model directory over that path. Keeping the weights at an unmounted
 # read-only path is what makes the offline contract survive compose deployment.
 # This is an allowlisted second root for the face loader only, not a general
 # relaxation of require_models_subpath: roster writes still stay under /models.
-FACE_BAKED_MODELS_ROOT = "/opt/phanthy-motus/face-models"
+FACE_BAKED_MODELS_ROOT = os.environ.get(
+    "FACE_BAKED_MODELS_ROOT", "/opt/phanthy-motus/face-models"
+)
 FACE_SCRFD25G_W600K_R50_FILES = {
     "scrfd_2.5g_bnkps.onnx": FACE_SCRFD25G_FILES["scrfd_2.5g_bnkps.onnx"],
-    # Re-downloaded from buffalo_l.zip and hashed after extraction. 112x112 in,
-    # 512-d out; the ZIP itself is pinned separately below.
+    # Directly re-downloaded from the mirrors below and hashed. 112x112 in,
+    # 512-d out.
     "w600k_r50.onnx": {
         "size": 174383860,
         "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
     },
-}
-FACE_BUFFALO_L_ARCHIVE = {
-    "url": os.environ.get(
-        "FACE_BUFFALO_L_ARCHIVE_URL",
-        "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
-    ),
-    "filename": "buffalo_l.zip",
-    "size": 288621354,
-    "sha256": "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f",
 }
 FACE_BUFFALO_L_MEMBER = "w600k_r50.onnx"
 
@@ -990,17 +1023,13 @@ def ensure_face_model(model_dir: str, bundle: str = "face",
         rec_name = FACE_BUFFALO_L_MEMBER
         paths = ensure_verified_bundle(
             bundle, model_dir, base, {det_name: files[det_name]},
-            progress_cb=progress_cb,
+            progress_cb=progress_cb, probe_sources=False,
         )
-        paths[rec_name] = ensure_verified_zip_member(
-            bundle,
-            model_dir,
-            FACE_BUFFALO_L_ARCHIVE["url"],
-            FACE_BUFFALO_L_ARCHIVE,
-            rec_name,
-            files[rec_name],
-            progress_cb=progress_cb,
-        )
+        paths.update(ensure_verified_bundle(
+            bundle, model_dir, FACE_W600K_R50_SOURCES,
+            {rec_name: files[rec_name]},
+            progress_cb=progress_cb, probe_sources=False,
+        ))
         return paths
     return ensure_verified_bundle(bundle, model_dir, base, files,
                                   progress_cb=progress_cb)

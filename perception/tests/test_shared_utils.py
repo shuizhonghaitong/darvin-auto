@@ -544,6 +544,28 @@ def test_ensure_verified_bundle_retries_then_fails(tmp_path, monkeypatch):
     assert not (tmp_path / "m" / "det.engine").exists()
 
 
+def test_fetch_pinned_file_backs_off_exponentially(tmp_path, monkeypatch):
+    payload = b"expected-bytes"
+    metadata = _manifest({"m.bin": payload})["m.bin"]
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(
+        model_downloader, "urlopen",
+        lambda url, timeout=0: calls.append(url) or _FakeResponse(b"bad"),
+    )
+    monkeypatch.setattr(model_downloader.time, "sleep", sleeps.append)
+
+    with pytest.raises(RuntimeError, match="failed to download m.bin"):
+        model_downloader._fetch_pinned_file(
+            "m", "https://example/m.bin", str(tmp_path / "m.bin"), metadata,
+        )
+
+    assert len(calls) == 3
+    assert sleeps == [3, 6]
+    assert not (tmp_path / "m.bin").exists()
+
+
 def test_select_bundle_family(tmp_path, monkeypatch):
     bundles = {
         "jp511": {"base_url": "https://x/jp511", "files": {}},

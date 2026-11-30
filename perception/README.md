@@ -2714,18 +2714,19 @@ different places:
   disk in exchange for an unvalidated recogniser. If someone wants it, validate it
   against a real face set first and give it its own row and threshold.
 
-`scrfd25g_w600k_r50` reuses that detector and takes its recogniser directly from
-InsightFace's pinned `buffalo_l.zip` release. The image build verifies the
-288,621,354-byte archive's SHA256, extracts only `w600k_r50.onnx`, verifies that
-member's 174,383,860-byte size and SHA256, and installs it under
-`/opt/phanthy-motus/face-models/scrfd25g_w600k_r50/`. That path is deliberately
-outside `/models`: `deploy/service.yml` bind-mounts the host's
-`/opt/embodied/models` over `/models`, so weights baked there would be hidden by
-the deployment and the offline image would find no model. The roster and uploads
-still use `/models`; only the immutable weights use the baked root. The other
-networks in buffalo_l are never installed. After that prefetch layer the image sets
-`PHANTHY_OFFLINE=1`, so runtime loads the fixed local files and cannot fall back
-to a download.
+`scrfd25g_w600k_r50` reuses that detector and fetches `w600k_r50.onnx` as a
+single 174,383,860-byte file from domestic mirrors, in order: `hf-mirror.com`
+then `modelscope.cn`. The build deliberately does not use InsightFace's upstream
+GitHub release ZIP because Orin machine 6 has no route to github.com. Each
+source must match the pinned size and SHA256 before its bytes are accepted; the
+file is installed under `/opt/phanthy-motus/face-models/scrfd25g_w600k_r50/`.
+That path is deliberately outside `/models`: `deploy/service.yml` bind-mounts the
+host's `/opt/embodied/models` over `/models`, so weights baked there would be
+hidden by the deployment and the offline image would find no model. The roster
+and uploads still use `/models`; only the immutable weights use the baked root.
+The other networks in buffalo_l are never installed. After that prefetch layer
+the image sets `PHANTHY_OFFLINE=1`, so runtime loads the fixed local files and
+cannot fall back to a download.
 
 Either way the rule is the same as everywhere else: **re-download from COS and pin
 the hash of what came back**, not of what you uploaded.
