@@ -22,6 +22,20 @@ except ImportError:  # pragma: no cover - Windows/macOS dev hosts
 
 log = logging.getLogger(__name__)
 
+
+def _offline_only() -> bool:
+    """True when the deployment must load only baked weights and never touch
+    the network at runtime. The Dockerfile sets this; on an edge box a runtime
+    download is the historical ``exit 1`` (the build machine's fast link is not
+    present on the robot), so a missing weight is a build defect to surface, not
+    a download to attempt."""
+    return os.environ.get("PHANTHY_OFFLINE", "").strip().lower() in {
+        "1", "true", "yes", "on"}
+
+
+class OfflineModelMissingError(RuntimeError):
+    """A required baked weight is absent while ``PHANTHY_OFFLINE`` is set."""
+
 COS_BASE = "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public"
 
 
@@ -124,6 +138,12 @@ def ensure_model(name: str, model_dir: str, progress_cb=None,
     if os.path.exists(check_path):
         log.info(f"[model_downloader] {name}: already exists at {model_dir}")
         return
+
+    if not os.path.exists(check_path) and _offline_only():
+        raise OfflineModelMissingError(
+            f"{name}: required weight {check_path} is not present and "
+            f"PHANTHY_OFFLINE is set — models must be baked into the image at "
+            f"build time; refusing to download at runtime.")
 
     os.makedirs(model_dir, exist_ok=True)
     lock_path = os.path.join(model_dir, f".{name}.lock")
@@ -283,7 +303,7 @@ def _common_prefix_from_names(names: list[str]) -> str:
 # (see utils.tensorrt_runtime).
 
 
-MODELS_ROOT = "/models"
+MODELS_ROOT = os.environ.get("PHANTHY_MODELS_DIR", "/models")
 
 
 def require_models_subpath(path: str, root: str = MODELS_ROOT) -> str:
@@ -364,6 +384,16 @@ def ensure_verified_bundle(
     if _bundle_matches(model_dir, files):
         log.info(f"[model_downloader] {name}: verified bundle already at {model_dir}")
         return paths
+
+    if _offline_only():
+        missing = [os.path.join(model_dir, f) for f in files
+                   if not _file_matches(os.path.join(model_dir, f), files[f])]
+        if missing:
+            raise OfflineModelMissingError(
+                f"{name}: baked weight bundle incomplete at {model_dir} and "
+                f"PHANTHY_OFFLINE is set (missing/invalid: "
+                f"{[os.path.basename(m) for m in missing]}) — refusing to "
+                f"download at runtime.")
 
     os.makedirs(model_dir, exist_ok=True)
     # Platform instances share /models. Serialize the download so a cold

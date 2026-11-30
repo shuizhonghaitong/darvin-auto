@@ -38,6 +38,19 @@ SPEECH_THRESH  = 0.5
 SILENCE_THRESH = 0.35
 SILENCE_FRAMES = 16
 
+# Where the baked weights live. The Dockerfile sets PHANTHY_MODELS_DIR to an
+# image-internal path (NOT the host-mounted /models, which a fresh host mount
+# would shadow) so the ASR card is 100% offline at runtime. Dev hosts without
+# the env var keep the historical /models default.
+MODELS_ROOT = os.environ.get("PHANTHY_MODELS_DIR", "/models")
+
+
+def _rebase_model_dir(path: str) -> str:
+    """Point a historical /models/... path at MODELS_ROOT when it was overridden."""
+    if isinstance(path, str) and path.startswith("/models/") and MODELS_ROOT != "/models":
+        return MODELS_ROOT.rstrip("/") + path[len("/models"):]
+    return path
+
 # Documented AudioChunk contract — see perception/README.md ("Audio Requirements
 # for ASR"): 16 kHz mono PCM_S16_LE, at least 512 samples per chunk.
 AUDIO_FORMAT       = "audio/pcm-16k"
@@ -1201,8 +1214,8 @@ def _model_dir_for(cfg: dict, spec: dict) -> str:
     """
     requested = cfg.get('model_dir')
     if not requested or (requested in _REGISTRY_DIRS and requested != spec["dir"]):
-        return spec["dir"]
-    return requested
+        return _rebase_model_dir(spec["dir"])
+    return _rebase_model_dir(requested)
 
 
 def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
@@ -1351,7 +1364,7 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
     import sherpa_onnx
     from utils.model_downloader import ensure_model
 
-    vad_model_dir = '/models/sherpa-onnx/vad'
+    vad_model_dir = _rebase_model_dir('/models/sherpa-onnx/vad')
     ensure_model("vad", vad_model_dir)
     vad_model_path = os.path.join(vad_model_dir, "silero_vad.onnx")
 
@@ -1585,7 +1598,8 @@ class _ASRNode(Node):
                  vad_pre_roll_ms: int = 500, speaker=None,
                  publish_background: bool = True,
                  emit_audio_tags: bool = True,
-                 emit_emotion: bool = False, direction_topic: str = ''):
+                 emit_emotion: bool = False, direction_topic: str = '',
+                 frontend=None):
         node_name = f"asr_{node_suffix}" if node_suffix else "asr"
         super().__init__(node_name)
         self._input_topic  = input_topic
@@ -1614,6 +1628,8 @@ class _ASRNode(Node):
         # utterance with no identity is a complete, publishable result, and ASR
         # must never fail or stall because voiceprints are unavailable.
         self._speaker = speaker
+        # Shared fan-noise front-end (see ASRPlugin); None = disabled.
+        self._frontend = frontend
         # Whether to publish what the robot heard but was not addressed by.
         # The publisher itself is always created: creating it lazily would mean
         # a config flip could not take effect without restarting the node, and a
@@ -1678,6 +1694,12 @@ class _ASRNode(Node):
         if self._direction_topic:
             self._direction_sub = self.create_subscription(
                 String, self._direction_topic, self._direction_cb, _LOW_LAT_QOS)
+        # B-board lesson: report ready only after the ROS2 endpoints are truly
+        # registered. rclpy raises on a failed create_*, so both being non-None
+        # here is the real proof — assert it so a regression cannot hand the
+        # shell a stack with no I/O and still answer /ready.
+        assert self._sub is not None and self._pub is not None, \
+            "[asr] ROS2 subscription/publisher not registered before start"
         # A fresh event, not .clear(): the previous worker thread and _audio_cb
         # closures still hold a reference to the old one.
         self._stop_event = threading.Event()
@@ -2036,6 +2058,10 @@ class _ASRNode(Node):
             except Exception:
                 continue
             try:
+                # Fan-noise front-end on the segmented utterance (frame-
+                # independent, logged no-op on any failure) before the decoder.
+                if self._frontend is not None and self._frontend.enabled:
+                    utterance = self._frontend.process(utterance)
                 wav   = _pcm16_to_wav(utterance)
 
                 # 性能 span 记录
@@ -2153,6 +2179,30 @@ class _ASRNode(Node):
 
 # ── Plugin ────────────────────────────────────────────────────────────────────
 
+def _validate_adapter_callbacks(adapter) -> None:
+    """Fail fast (B-board lesson) if the loaded adapter does not expose the
+    transcription callbacks the worker relies on. A mis-shipped weight or a
+    renamed binding must surface at plugin init, not as silent empty text on
+    every utterance. Non-ASRAdapter stand-ins (unit-test stubs) are skipped:
+    the contract is only knowable for real adapters."""
+    import inspect
+    if adapter is None or not isinstance(adapter, ASRAdapter):
+        return
+    for name in ("transcribe",):
+        fn = getattr(adapter, name, None)
+        if not callable(fn):
+            raise RuntimeError(
+                f"[asr] adapter {type(adapter).__name__} is missing the "
+                f"required callback '{name}'")
+    sig = inspect.signature(adapter.transcribe)
+    params = [p for p in sig.parameters.values()
+              if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if len(params) < 2:
+        raise RuntimeError(
+            f"[asr] adapter.transcribe signature {sig} does not accept "
+            f"(wav_bytes, language)")
+
+
 class ASRPlugin:
     PREFIX = "asr"
 
@@ -2184,6 +2234,13 @@ class ASRPlugin:
         # needs no lock.
         self._load_status  = ""
         self._adapter      = _build_asr_adapter(plugin_cfg)
+        _validate_adapter_callbacks(self._adapter)
+        # Fan-noise front-end (model-free DSP; optional GT-CRN). Built here so it
+        # is the single shared instance the worker thread applies per utterance.
+        from plugins.audio_frontend import build_from_config as _build_frontend
+        self._frontend = _build_frontend(plugin_cfg)
+        log.info(f"[asr] audio frontend: {self._frontend.describe()} "
+                 f"(models_root={MODELS_ROOT})")
         vad_cfg            = plugin_cfg.get('vad', {})
         self._vad_backend  = vad_cfg.get('model', 'sherpa_onnx') or 'sherpa_onnx'
         self._vad_threshold = float(vad_cfg.get('threshold', SPEECH_THRESH))
@@ -2476,7 +2533,8 @@ class ASRPlugin:
                                     publish_background=self._publish_background_enabled,
                                     emit_audio_tags=self._emit_audio_tags,
                                     emit_emotion=self._emit_emotion,
-                                    direction_topic=direction_topic)
+                                    direction_topic=direction_topic,
+                                    frontend=self._frontend)
                     try:
                         self._executor.add_node(node)
                     except Exception:
@@ -2722,7 +2780,7 @@ def _vad_segment_sync(audio_bytes: bytes, model: str = 'silero',
         import sherpa_onnx
         from utils.model_downloader import ensure_model
 
-        vad_model_dir = '/models/sherpa-onnx/vad'
+        vad_model_dir = _rebase_model_dir('/models/sherpa-onnx/vad')
         ensure_model("vad", vad_model_dir)
         # min_silence_duration is deliberately short: the loop below owns
         # segmentation via SILENCE_FRAMES. Passing silence_ms here too would

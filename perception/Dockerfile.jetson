@@ -588,6 +588,36 @@ COPY perception/utils/     /work/utils/
 COPY perception/config.yaml /work/config.yaml
 COPY perception/deploy/    /deploy/
 
+# ── Offline ASR weights (competition hard lesson: NO runtime downloads) ─────
+# The robot has no reliable egress: the previous board's containers died with
+# exit 1 whenever the ASR card fetched a weight at start. Every weight the
+# asr card can need (SenseVoice-small int8 + Silero VAD + optional GT-CRN) is
+# therefore downloaded AT BUILD TIME into a fixed image-internal directory —
+# /opt/phanthy/asr_models, deliberately NOT the host-mounted /models, which a
+# fresh robot mount would shadow — and PHANTHY_OFFLINE makes the runtime
+# downloader fail fast instead of touching the network.
+#
+# The next two RUN layers close the readiness loop:
+#   1. bake: fetch + unpack the exact bundles utils/model_downloader.py would
+#      download, so image bytes == runtime bytes;
+#   2. assert: on this JetPack line's Python, import sherpa-onnx and the
+#      numpy-only front-end, load the baked recognizer and run one silent
+#      inference. A corrupt or incompatible weight fails the BUILD, not the
+#      robot.
+ENV PHANTHY_MODELS_DIR=/opt/phanthy/asr_models
+ENV PHANTHY_OFFLINE=1
+ENV ASR_PLUGIN=asr
+# Two inference instances share this Orin; keep the CUDA context lazy and the
+# glibc arena count small so the second start cannot OOM-kill the first.
+ENV CUDA_MODULE_LOADING=LAZY
+ENV OMP_NUM_THREADS=1
+ENV MALLOC_ARENA_MAX=2
+ARG ASR_COS_BASE=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public
+RUN . /etc/jetpack.env; \
+    python3 /work/utils/bake_asr_models.py "${ASR_COS_BASE}" "${PHANTHY_MODELS_DIR}"
+RUN . /etc/jetpack.env; \
+    PERCEPTION_SRC=/work python3 /work/utils/assert_asr_offline.py
+
 # ── Thai frontend self-check, on the real interpreter ──────────────────────────
 # Runs the frontend that was just copied in, on the Python this image actually
 # ships, and asserts the one invariant the Thai engine depends on: every character
