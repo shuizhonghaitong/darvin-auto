@@ -702,8 +702,10 @@ EXPOSE 15721
 # the failure would surface at runtime as a missing rclpy, not at build time.
 RUN . /etc/jetpack.env; \
     PTH="/usr/local/lib/python${PY_ABI}/dist-packages/ros_ws.pth"; \
-    find /ros_ws/install -name "site-packages" -type d > "${PTH}" && \
-    find /opt/ros/humble/install -name "site-packages" -type d >> "${PTH}" && \
+    { find /ros_ws/install -type d \( -name "site-packages" -o -name "dist-packages" \); \
+      find /opt/ros/humble/install -type d \( -name "site-packages" -o -name "dist-packages" \); \
+    } | sort -u > "${PTH}" && \
+    test -s "${PTH}" && \
     echo "[build] ${PTH}:" && cat "${PTH}"
 
 # ROS2 shared libraries（audio_msgs .so 等）
@@ -728,7 +730,15 @@ ENV RCUTILS_COLORIZED_OUTPUT=0
 # recognize(), and an OCRPlugin preload + start() that must register its
 # subscription. Any failure aborts the build with a traceback.
 COPY perception/tools/ocr_build_assert.py /tmp/ocr_build_assert.py
-RUN timeout 900 python3 /tmp/ocr_build_assert.py && rm -f /tmp/ocr_build_assert.py
+RUN bash -lc 'set -e; \
+    for setup in /opt/ros/humble/setup.bash \
+                 /opt/ros/humble/install/setup.bash \
+                 /ros_ws/install/setup.bash; do \
+        if [ -f "$setup" ]; then . "$setup"; fi; \
+    done; \
+    python3 -c "import rclpy; print(\"[ocr-assert] sourced ROS2 rclpy:\", rclpy.__file__)"; \
+    timeout 900 python3 /tmp/ocr_build_assert.py' && \
+    rm -f /tmp/ocr_build_assert.py
 
 CMD ["/bin/bash", "-c", \
     "export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libgomp.so.1 && \
