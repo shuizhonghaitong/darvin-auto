@@ -119,3 +119,73 @@ def test_vad_worker_is_called_with_the_arguments_it_declares():
         f"_vad_worker takes {len(params)} arguments {list(params)} but is called "
         f"with {len(args)}: {args}"
     )
+
+
+def test_stop_flushes_and_emits_the_active_vad_segment(monkeypatch):
+    """The online 50-65 s cases ended on a silence boundary; stopping the card
+    while the VAD still held un-emitted speech dropped that tail. The worker
+    must flush() on exit and push the buffered utterance to the result queue.
+    """
+    import queue
+    import sys
+    import types
+
+    from plugins import asr
+    from utils import model_downloader
+
+    class _Segment:
+        samples = [0] * 9000  # 18,000 PCM bytes > the 500 ms emit floor
+        start = 0
+
+    class _Vad:
+        def __init__(self, _config, buffer_size_in_seconds=None):
+            self._pending = [_Segment()]
+            self._flushed = False
+
+        def empty(self):
+            return not (self._flushed and self._pending)
+
+        def flush(self):
+            self._flushed = True
+
+        @property
+        def front(self):
+            return self._pending[0]
+
+        def pop(self):
+            self._pending.pop(0)
+
+        def accept_waveform(self, _samples):
+            pass
+
+        def is_speech_detected(self):
+            return False
+
+    class _Queue:
+        def __init__(self):
+            self.items = []
+
+        def get(self, timeout=None):
+            raise queue.Empty
+
+        def put(self, item):
+            self.items.append(item)
+
+    class _Stop:
+        def is_set(self):
+            return True
+
+    fake = types.ModuleType("sherpa_onnx")
+    fake.VadModelConfig = lambda **kwargs: kwargs
+    fake.SileroVadModelConfig = lambda **kwargs: kwargs
+    fake.VoiceActivityDetector = _Vad
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
+    monkeypatch.setattr(model_downloader, "ensure_model", lambda *a, **k: None)
+
+    result_q = _Queue()
+    asr._vad_worker(_Queue(), result_q, _Stop(), "silero", 0.35, 400)
+
+    utterances = [item for item in result_q.items if isinstance(item, tuple)
+                  and len(item) == 5]
+    assert len(utterances) == 1, result_q.items
+    assert len(utterances[0][0]) == 18000

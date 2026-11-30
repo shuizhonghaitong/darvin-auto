@@ -85,15 +85,36 @@ def test_cpu_entries_are_never_fp16():
 
 
 def test_download_keys_resolve():
-    """A gpu entry must name a pinned bundle; a cpu entry a legacy archive."""
+    """Every download key must name the registry that will actually fetch it.
+
+    GPU and pinned CPU entries are loose, size/SHA256-verified bundles. Unpinned
+    CPU entries are legacy archives in MODELS.
+    """
     for model, device, spec in _device_specs():
         key = spec["download"]
         if device == "gpu":
             assert key in model_downloader.SHERPA_GPU_BUNDLES, \
                 f"{model}/gpu download key {key!r} is not a SHERPA_GPU_BUNDLES entry"
+        elif spec.get("pinned"):
+            assert key in model_downloader.SHERPA_ASR_BUNDLES, \
+                f"{model}/{device} pinned key {key!r} is not a SHERPA_ASR_BUNDLES entry"
         else:
             assert key in model_downloader.MODELS, \
                 f"{model}/cpu download key {key!r} is not a MODELS entry"
+
+
+def test_firered_is_the_default_and_cpu_only():
+    info = asr.ASR_MODELS["firered-asr2-zh-en"]
+    assert asr.DEFAULT_ASR_MODEL == "firered-asr2-zh-en"
+    assert list(info["devices"]) == ["cpu"]
+    assert info["devices"]["cpu"]["pinned"] is True
+    assert info["devices"]["cpu"]["dtype"] == "int8"
+
+
+def test_paraformer_rollback_is_pinned_and_cpu_only():
+    info = asr.ASR_MODELS["paraformer-zh"]
+    assert list(info["devices"]) == ["cpu"]
+    assert info["devices"]["cpu"]["pinned"] is True
 
 
 def test_model_dirs_are_unique():
@@ -106,6 +127,30 @@ def test_default_model_exists_and_is_the_schema_default():
     assert asr.DEFAULT_ASR_MODEL in asr.ASR_MODELS
     schema = asr.TOOLS[0]["configSchema"]["properties"]
     assert schema["asr_model"]["default"] == asr.DEFAULT_ASR_MODEL
+
+
+def test_firered_adapter_calls_sherpa_from_fire_red_asr(tmp_path, monkeypatch):
+    """The deployed wheel's loader is the contract: wrong kwargs fail the build,
+    not the first utterance. Assert the exact encoder/decoder/tokens wiring."""
+    calls = {}
+
+    class _Recognizer:
+        @staticmethod
+        def from_fire_red_asr(**kwargs):
+            calls.update(kwargs)
+            return object()
+
+    fake = types.ModuleType("sherpa_onnx")
+    fake.OfflineRecognizer = _Recognizer
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
+
+    asr.SherpaOnnxFireRedAsrAdapter(str(tmp_path), "cpu", 2)
+
+    assert calls["encoder"] == str(tmp_path / "encoder.int8.onnx")
+    assert calls["decoder"] == str(tmp_path / "decoder.int8.onnx")
+    assert calls["tokens"] == str(tmp_path / "tokens.txt")
+    assert calls["num_threads"] == 2
+    assert calls["provider"] == "cpu"
 
 
 def test_schema_enum_matches_the_registry():
@@ -132,7 +177,7 @@ def test_asr_models_supporting():
     assert "parakeet-en" in asr.asr_models_supporting("gpu")
     # Measured 0.80x on CUDA — deliberately absent.
     assert "x-asr-zh-en" not in asr.asr_models_supporting("gpu")
-    # Only the int8 CPU bundle was measured/admitted for the R2 default.
+    # Only the int8 CPU bundle was measured/admitted for the R4 rollback.
     assert "paraformer-zh" not in asr.asr_models_supporting("gpu")
     assert asr.asr_models_supporting("cpu") == sorted(asr.ASR_MODELS)
 

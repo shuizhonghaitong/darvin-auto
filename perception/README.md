@@ -1464,31 +1464,44 @@ just a different provider string.
 
 | `asr_model` | `device: cpu` | `device: gpu` | gpu speed-up |
 |-------------|---------------|---------------|--------------|
-| `paraformer-zh` (default) | int8, 227 MB | — not offered | measured CPU-only |
+| `firered-asr2-zh-en` (default) | int8, 1.23 GB | — not offered | measured CPU-only |
+| `paraformer-zh` (rollback) | int8, 227 MB | — not offered | measured CPU-only |
 | `sensevoice-small` | int8, 228 MB | **fp16, 448 MB** | **3.4x** per utterance ⚠️ |
 | `x-asr-zh-en` | int8 + fp32 | — not offered | 0.80x, i.e. slower |
 | `parakeet-en` | int8, 104 MB | **fp32, 437 MB** | **4.9x** long / **2.0x** short |
 
-### R2 model selection: Paraformer-zh int8
+### R4 model selection: FireRedASR2 AED int8
 
-R2 replaced the previous `sensevoice-small` + HPF100 default with
-`sherpa-onnx-paraformer-zh-int8-2025-10-07` and **disabled the DSP front-end**.
-`config.yaml` ships `asr_model: paraformer-zh`, `frontend.enabled: false` and
-`vad.threshold: 0.35`. The model and all baked files are pinned by size + SHA256
-in `utils/bake_asr_models.py`; `SenseVoice-small` int8 remains baked as rollback.
-Paraformer's two files are fetched directly from mainland-reachable mirrors in
-the order `hf-mirror.com` → ModelScope `master` → ModelScope pinned revision;
-GitHub is not a build dependency. Each mirror gets three attempts with
-exponential backoff, interrupted transfers resume from `.part` with HTTP Range,
-and the existing size/SHA256 pin still decides acceptance. SenseVoice, Silero
-VAD and GT-CRN are served from the Beijing COS base passed to the bake script.
+R4 replaced R2's `paraformer-zh` default with the AED export
+`sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26` and **re-enabled HPF100**.
+`config.yaml` ships `asr_model: firered-asr2-zh-en`, `frontend.enabled: true`,
+`hpf_cutoff: 100` and `vad.threshold: 0.35`. The model's loose
+`encoder.int8.onnx`, `decoder.int8.onnx` and `tokens.txt` are pinned by size +
+SHA256 in both `utils/bake_asr_models.py` and `utils/model_downloader.py`.
+`paraformer-zh` and `sensevoice-small` int8 stay baked as rollbacks;
+`paraformer-zh` is the fast Mandarin fallback, not the default, because its r3
+online trial scored **49.04** versus **58.23** for SenseVoice-small int8.
+
+Every baked weight comes from mainland-reachable mirrors; GitHub is not a build
+dependency. FireRedASR2 is fetched from two verified `hf-mirror.com` copies
+(primary `csukuangfj2/...`, alternate `ifreeking/...`) with an optional
+operator-held Beijing COS path appended when `cos_base` is supplied. The
+ModelScope and pre-existing COS copies of this ONNX export returned 404 during
+build validation, so the shipped bake relies on `hf-mirror.com` only. The legacy
+Paraformer files use `hf-mirror.com` → ModelScope `master` → ModelScope pinned
+revision. Each mirror gets three attempts with exponential backoff, interrupted
+transfers resume from `.part` with HTTP Range, and the size/SHA256 pin decides
+acceptance. SenseVoice, Silero VAD and GT-CRN are served from the Beijing COS
+base passed to the bake script. Runtime sets `PHANTHY_OFFLINE=1`; a missing or
+invalid weight raises `OfflineModelMissingError` instead of downloading.
 
 The objective panel used 72 unique AISHELL-1 utterances from four speakers ×
 four conditions (clean, fan@5 dB, white@5 dB, reverb+fan@5 dB) = 288 clips, with
 one 41.223 s reverb+fan long clip for segmentation stability. Measurements were
 on an x86_64 dev host (`sherpa-onnx` 2.0.3, `num_threads=2`), not yet on the
-Orin; ARM64 latency/RSS validation remains a pre-submit risk even though the
-selected candidate is far below the hard limits:
+Orin. The 288-clip result is inside the 1.8 GB per-instance line, but a longer
+noisy mixed-language stress run exceeded it, so ARM64 latency/RSS validation
+remains a pre-submit risk:
 
 | scheme | overall CER | clean | fan5 | white5 | reverb+fan | peak RSS | mean / p95 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1496,21 +1509,43 @@ selected candidate is far below the hard limits:
 | Paraformer + HPF100 | 4.60% | 2.00% | 1.71% | 11.43% | 3.24% | 506.8 MB | 0.313 / 0.478 s |
 | **Paraformer, no front-end** | **4.26%** | **1.81%** | **1.52%** | 10.57% | **3.14%** | **489 MB** | **0.171 / 0.253 s** |
 | Paraformer + HPF + GTCRN | 6.83% | 1.91% | 2.29% | 18.95% | 4.19% | 489.9 MB | 0.580 / 0.879 s |
-| FireRedASR2 AED int8 + HPF | 0.62% | 0.29% | 0.10% | 1.81% | 0.29% | 1685 MB | 2.199 / 3.415 s |
+| **FireRedASR2 AED int8 + HPF100** | **0.62%** | **0.29%** | **0.10%** | **1.81%** | **0.29%** | **1685 MB** | **2.199 / 3.415 s** |
 | FireRedASR2 CTC int8 | 4.45% | 3.43% | 3.52% | 7.05% | 3.81% | 1005.6 MB | 1.483 / 2.297 s |
 
-The AED model has the best CER but is rejected: 1685 MB peak RSS leaves no
-safety margin for two instances on an 8 GB Orin, and p95 already exceeds 3 s on
-x86 before any Orin penalty. Its CTC variant stays inside RSS but is slower and
-worse overall than Paraformer. GTCRN hurts clean/white CER and adds latency, so
-it stays optional and off. HPF100 also makes Paraformer worse overall than no
-front-end, hence the `frontend.enabled: false` default.
+FireRedASR2 AED is the R4 winner: on the real-AISHELL noise/reverb panel it cut
+overall CER from 7.19% to 0.62%, won every slice including white@5 dB, and unlike
+the failing online Paraformer run it preserves mixed English words and emits
+punctuation/ITN. Its peak RSS was **1685.0 MB** in the 288-clip run. The same
+`sherpa-onnx` 2.0.3 build reached **1824.9 MB** in a two-thread 32-clip noisy
+code-switch/reverb stress run (CER 22.328%, mean/p95 2.901/3.650 s), i.e. **over
+the 1.8 GB budget**; a separate one-thread run peaked at 1824.7 MB with
+4.939/6.337 s latency. The deployed JP6 image pins `sherpa-onnx` 1.13.6; that wheel
+measured **1639.2 MB** peak on the 16-clip clean mixed panel (CER 19.847%,
+2.917/3.412 s) and **1664.8 MB** on the 32-clip noisy mixed panel (CER 22.328%,
+2.766/3.167 s). Those deployed-wheel runs are inside the line, but every number
+here is x86_64, **not Orin NX**: ARM64 RSS and latency still require a robot
+measurement. The 288-clip latency was 2.199/3.415 s mean/p95 at two threads.
 
-On the long clip the 0.35 VAD threshold produced 5 segments / 31.652 s speech /
-13.40% CER at 1.519 s, versus 25.796 s / 22.68% at 0.50; duplicate-5-gram rate
+Rejected alternatives: the older FireRedASR-AED-L int8 peaked at **3047.5 MB**
+RSS (1832.8 MB immediately after load) with 0.476% AISHELL CER and
+6.060/9.218 s mean/p95, so it cannot satisfy the per-instance memory budget.
+FireRedASR2 CTC int8 stayed inside RSS but was slower and worse (4.45%); GTCRN
+hurts clean/white CER and adds latency; HPF100 makes Paraformer worse overall
+than no front-end. Whisper-large-v3-turbo / medium / Belle comparison is
+incomplete: the ARM64 `faster-whisper`/CTranslate2 path is expected to exceed
+the memory budget, and the sherpa-onnx turbo download did not finish in this
+run, so no Whisper row is claimed. Full evidence:
+`/workspace/eval_asr_r4_report.json`.
+
+On the long clip, the 0.35 VAD threshold produced 5 segments / 31.652 s speech /
+13.40% CER at 1.519 s versus 25.796 s / 22.68% at 0.50; duplicate-5-gram rate
 was 0.0. The fan-only stress input produced zero speech segments at 0.35, 0.50,
-0.65 and 0.80, so the looser threshold did not start decoding the noise floor in
-this panel. Full evidence: `/workspace/eval_asr_r2_report.json`.
+0.65 and 0.80, so the looser threshold did not decode the noise floor in that
+panel. The online 50-65 s cases ended on the 1500 ms silence boundary, which
+exposed a second bug: `_vad_worker` exited without flushing an active,
+not-yet-emitted utterance. R4 calls `vad.flush()` on stop and drains that segment
+through the same `_consume_segments()` path, so the last words are no longer
+dropped when the operator stops the card.
 
 ### Removed models
 

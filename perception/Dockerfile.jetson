@@ -597,23 +597,25 @@ COPY perception/deploy/    /deploy/
 # PHANTHY_OFFLINE makes the runtime downloader fail fast instead of touching
 # the network.
 #
-# R2 default is Paraformer-zh int8 + Silero VAD at threshold 0.35, with the DSP
-# front-end OFF: on the 288-clip AISHELL panel that combination measured 4.26%
-# CER versus 7.19% for SenseVoice-small int8 + HPF100, and it was faster. The
-# int8 Paraformer bundle and every extracted file are pinned by size + SHA256
-# in utils/bake_asr_models.py. SenseVoice-small int8, Silero VAD and GT-CRN are
-# still baked: SenseVoice is the rollback, GT-CRN remains the optional
-# measured-and-rejected experiment. Nothing is fetched at runtime.
+# R4 default is FireRedASR2 AED int8 + HPF100 + Silero VAD at threshold 0.35:
+# on the 288-clip AISHELL panel it measured 0.62% CER versus 7.19% for the
+# online SenseVoice-small int8 + HPF100 baseline, while preserving mixed
+# English and punctuation. The loose encoder/decoder/tokens files and every
+# rollback weight are pinned by size + SHA256 in utils/bake_asr_models.py.
+# Paraformer-zh and SenseVoice-small int8 remain baked as measured rollbacks;
+# GT-CRN remains the optional measured-and-rejected denoiser. Nothing is
+# fetched at runtime.
 #
 # The next two RUN layers close the readiness loop:
 #   1. bake: fetch + hash-verify + unpack the exact bundles the runtime registry
 #      names, so image bytes == runtime bytes;
-#   2. assert: on this JetPack line's Python, load the baked Paraformer
-#      recognizer via OfflineRecognizer.from_paraformer and run one silent
-#      inference, assert the SenseVoice rollback files exist, and assert the
-#      shipped config is asr_model=paraformer-zh, frontend.enabled=false and
-#      vad.threshold=0.35. A corrupt/incompatible weight or config drift fails
-#      the BUILD, not the robot.
+#   2. assert: on this JetPack line's Python, load the baked FireRedASR2
+#      recognizer via OfflineRecognizer.from_fire_red_asr and run one silent
+#      inference, assert the Paraformer and SenseVoice rollback files exist,
+#      and assert the shipped config is asr_model=firered-asr2-zh-en,
+#      frontend.enabled=true with hpf_cutoff=100 and vad.threshold=0.35. A
+#      corrupt/incompatible weight or config drift fails the BUILD, not the
+#      robot.
 ENV PHANTHY_MODELS_DIR=/opt/phanthy/asr_models
 ENV PHANTHY_OFFLINE=1
 ENV ASR_PLUGIN=asr

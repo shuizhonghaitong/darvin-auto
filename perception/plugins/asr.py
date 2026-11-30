@@ -671,9 +671,10 @@ TOOLS = [
                 # The two old bilingual paraformers and zipformer-en were dropped
                 # for accuracy; REMOVED_ASR_MODELS maps a card still holding one
                 # onto its replacement rather than letting it fail to resolve.
-                # paraformer-zh is the R2 measured winner for Mandarin: its CER
-                # beat SenseVoice-small on clean, fan-noise and reverb slices.
-                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "paraformer-zh"], "description": "ASR model (paraformer-zh = Mandarin offline SOTA, measured default; sensevoice-small = multilingual fallback; x-asr-zh-en = bilingual transducer with hotwords; parakeet-en = English offline CTC, noise-robust)", "default": "paraformer-zh", "scope": "shared"},
+                # firered-asr2-zh-en is the R4 measured winner: 0.62% CER on the
+                # 288-clip AISHELL noise/reverb panel versus 7.19% for the online
+                # SenseVoice baseline, while also preserving mixed English.
+                "asr_model":     {"type": "string", "enum": ["firered-asr2-zh-en", "x-asr-zh-en", "parakeet-en", "sensevoice-small", "paraformer-zh"], "description": "ASR model (firered-asr2-zh-en = R4 offline zh+en SOTA, measured default; paraformer-zh = fast Mandarin rollback; sensevoice-small = multilingual rollback; x-asr-zh-en = bilingual transducer with hotwords; parakeet-en = English offline CTC, noise-robust)", "default": "firered-asr2-zh-en", "scope": "shared"},
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
                 # field for the rest rather than offering a choice that would be
@@ -928,18 +929,78 @@ class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
         return result.text.strip(), tags, alignment
 
 
+class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
+    """Offline FireRedASR2 AED (zh+en) via sherpa-onnx.
+
+    R4 selection evidence (`/workspace/eval_asr_r4_report.json`): on 72 AISHELL-1
+    utterances × clean/fan@5dB/white@5dB/reverb+fan@5dB, FireRedASR2 AED int8 +
+    HPF100 measured 0.62% CER versus 7.19% for SenseVoice-small int8 + HPF100.
+    It also keeps mixed English words intact, which the online Paraformer run
+    split into individual letters. Peak RSS was 1685 MB with two threads on the
+    288-clip panel, but a longer noisy code-switch stress run on sherpa-onnx
+    2.0.3 reached 1824.9 MB, over the 1.8 GB line. The deployed 1.13.6 wheel
+    measured 1639.2/1664.8 MB on the clean/noisy mixed panels; Orin RSS remains
+    an unmeasured deployment risk.
+
+    The deployed Orin wheel already exposes `from_fire_red_asr`; no runtime
+    upgrade is required. Keep the output text unstripped except for surrounding
+    whitespace: the AED decoder emits punctuation and ITN, and downstream TTS
+    benefits from both.
+    """
+
+    def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
+        from utils.onnx_provider import provider_for_device
+
+        import sherpa_onnx
+        encoder_path = os.path.join(model_dir, "encoder.int8.onnx")
+        decoder_path = os.path.join(model_dir, "decoder.int8.onnx")
+        tokens_path = os.path.join(model_dir, "tokens.txt")
+        provider = provider_for_device(device, (encoder_path, decoder_path))
+
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+            encoder=encoder_path,
+            decoder=decoder_path,
+            tokens=tokens_path,
+            num_threads=num_threads,
+            provider=provider,
+        )
+        log.info(f"[asr] sherpa-onnx FireRedASR2 adapter loaded: "
+                 f"encoder={encoder_path}, device={device}, provider={provider}")
+
+    def transcribe(self, wav_bytes: bytes, language: str) -> str:
+        return self.transcribe_aligned(wav_bytes, language)[0]
+
+    def transcribe_aligned(self, wav_bytes: bytes, language: str,
+                           include_emotion: bool = False) -> tuple[str, dict, dict]:
+        import io as _io, wave as _wave
+        with _wave.open(_io.BytesIO(wav_bytes)) as wf:
+            pcm = wf.readframes(wf.getnframes())
+        n = len(pcm) // 2
+        samples = struct.unpack(f'<{n}h', pcm)
+        float_samples = [s / 32768.0 for s in samples]
+        float_samples += [0.0] * int(SAMPLE_RATE * 0.5)
+
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, float_samples)
+        self._recognizer.decode_streams([stream])
+        result = stream.result
+        alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
+                     'timestamps': list(getattr(result, 'timestamps', ()) or ()),
+                     'duration_s': n / SAMPLE_RATE}
+        return result.text.strip(), {}, alignment
+
+
 class SherpaOnnxParaformerAdapter(ASRAdapter):
     """Offline Paraformer-zh (Mandarin) via sherpa-onnx's native runtime.
 
     R2 selection evidence (`/workspace/eval_asr_r2_report.json`): on 72 AISHELL-1
     utterances × clean/fan-5dB/white-5dB/reverb+fan, Paraformer-zh int8 cut overall
     CER from 7.19% (SenseVoice-small int8 + HPF100) to 4.26% with no front-end.
-    It was also faster (p95 0.253 s vs 0.568 s) and stayed below 500 MB RSS. The
-    stronger FireRedASR2-AED result was rejected on the hard budget: 1.69 GB RSS
-    and p95 3.415 s on x86 before the usual Orin penalty.
-
-    Paraformer is Mandarin-only, but the robot ASR contest is Mandarin. The
-    multilingual SenseVoice entry remains registered as a rollback.
+    It was also faster (p95 0.253 s vs 0.568 s) and stayed below 500 MB RSS.
+    R4 superseded it with FireRedASR2 AED after the online r3 trial scored 49.04
+    and the code-switch proxy showed English words collapsing into Mandarin.
+    Paraformer remains the fast Mandarin rollback; SenseVoice-small remains the
+    multilingual rollback.
     """
 
     def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
@@ -1127,15 +1188,34 @@ ASR_MODELS = {
                     "dir": "/models/sherpa-onnx/parakeet-en-gpu"},
         },
     },
+    "firered-asr2-zh-en": {
+        "label": "FireRedASR2 AED zh+en INT8 (R4 winner)",
+        "adapter": SherpaOnnxFireRedAsrAdapter,
+        "devices": {
+            # R4 measurement on the 288-clip AISHELL noise/reverb panel:
+            # 0.62% CER overall, 1685 MB peak RSS, 2.199 s mean / 3.415 s p95
+            # on x86_64 with two threads. A longer noisy code-switch stress run
+            # on sherpa-onnx 2.0.3 peaked at 1824.9 MB (over budget); the
+            # deployed 1.13.6 wheel measured 1639.2/1664.8 MB on the mixed
+            # panels. The loose encoder/decoder/tokens files are pinned by size
+            # + SHA256 and downloaded through
+            # ensure_pinned_asr_model rather than the legacy archive path.
+            "cpu": {"download": "asr_firered2", "dtype": "int8",
+                    "dir": "/models/sherpa-onnx/firered-asr2-zh-en-int8",
+                    "pinned": True},
+        },
+    },
     "paraformer-zh": {
-        "label": "Paraformer zh INT8 (Mandarin offline, R2 winner)",
+        "label": "Paraformer zh INT8 (Mandarin offline, R2 rollback)",
         "adapter": SherpaOnnxParaformerAdapter,
         "devices": {
             # No gpu entry: only the int8 bundle was measured and admitted here.
             # R2 CPU numbers on the 288-clip AISHELL panel were 4.26% CER,
-            # 489 MB peak RSS, 0.171 s mean / 0.253 s p95 latency.
+            # 489 MB peak RSS, 0.171 s mean / 0.253 s p95 latency. R3's online
+            # trial dropped to 49.04, so this remains a speed rollback only.
             "cpu": {"download": "asr_paraformer", "dtype": "int8",
-                    "dir": "/models/sherpa-onnx/paraformer-zh"},
+                    "dir": "/models/sherpa-onnx/paraformer-zh",
+                    "pinned": True},
         },
     },
     "sensevoice-small": {
@@ -1166,7 +1246,7 @@ ASR_MODELS = {
     },
 }
 
-DEFAULT_ASR_MODEL = "paraformer-zh"
+DEFAULT_ASR_MODEL = "firered-asr2-zh-en"
 
 # Models that used to be in the registry, and what a card configured for one
 # now gets instead.
@@ -1345,7 +1425,13 @@ def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
     from utils.model_progress import fetch_status
     _on_progress, _on_stage = fetch_status(
         None if on_status is None else _status, model_name)
-    if device == "gpu":
+    if spec.get("pinned"):
+        # Size/SHA256-pinned loose files (FireRedASR2): there is no archive to
+        # unpack, so use the verified-bundle path directly.
+        from utils.model_downloader import ensure_pinned_asr_model
+        ensure_pinned_asr_model(spec["download"], model_dir,
+                                progress_cb=_on_progress)
+    elif device == "gpu":
         # Size/SHA256-pinned: these are the largest downloads in the stack.
         from utils.model_downloader import ensure_gpu_model
         ensure_gpu_model(spec["download"], model_dir, progress_cb=_on_progress)
@@ -1458,7 +1544,6 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         # runs on the GPU: silero VAD infers one 512-sample window at a time, so
         # a CUDA session pays a kernel launch plus a H2D/D2H copy per 32 ms of
         # audio for a model small enough to finish on one core. It would also
-        # hold a second CUDA context in this child process. Only ASR, KWS and
         # hold a second CUDA context in this child process. Only ASR and the
         # sherpa TTS engine follow `device`.
         provider="cpu",
@@ -1550,6 +1635,95 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
             wf.writeframes(pcm_bytes)
         _enforce_retention()
 
+    import struct as _struct
+
+    def _emit_utterance(utterance_end_ts):
+        nonlocal speech_buf, start_ts, end_ts
+        nonlocal utterance_pre_roll_bytes, utterance_capture_trusted
+        if len(speech_buf) <= SAMPLE_RATE:  # <=500ms
+            return
+        _log.info(
+            f"[vad-worker] utterance complete, len={len(speech_buf)} bytes, "
+            f"pre_roll_bytes={utterance_pre_roll_bytes}"
+        )
+        if save_vad_segments:
+            _save_segment_pcm(speech_buf)
+        # 第四项是这一段开头有多少字节是 pre-roll。对 ASR 它是有益的
+        # （不吃字头），对声纹 embedding 它是污染：vad_pre_roll_ms 默认
+        # 500，而一个 1.5 秒的段里 500 毫秒是静音或别人的尾音，占三分之
+        # 一。消费侧用它把 pre-roll 剥掉再算 embedding，transcribe 仍然
+        # 吃完整的 buffer。
+        #
+        # 必须从这里传出去：speech_buf 是 pre_pcm + seg_pcm 拼好的，
+        # 父进程看不出边界在哪。不传的话，调 vad_pre_roll_ms 会改变声纹
+        # 识别率，而没有人会想到去那里找。
+        result_q.put((speech_buf,
+                      utterance_end_ts if start_ts is None else start_ts,
+                      utterance_end_ts if end_ts is None else end_ts,
+                      utterance_pre_roll_bytes,
+                      utterance_capture_trusted))
+        speech_buf = b''
+        start_ts = None
+        end_ts = None
+        utterance_pre_roll_bytes = 0
+        utterance_capture_trusted = True
+
+    def _consume_segments(segment_end_ts, capture_trusted):
+        """Drain completed VAD segments into the current utterance.
+
+        The VAD only reports a segment after min_silence_duration of trailing
+        silence has elapsed, and that silence is not part of seg.samples. A
+        trusted capture stamp marks the first sample; advance to the chunk end
+        before rewinding the trailing silence. Arrival-time fallback and legacy
+        queue items retain their old anchor.
+        """
+        nonlocal speech_buf, start_ts, end_ts
+        nonlocal utterance_pre_roll_bytes, utterance_capture_trusted
+        while not vad.empty():
+            seg = vad.front
+            seg_pcm = _struct.pack(
+                f'<{len(seg.samples)}h',
+                *[int(max(-32768, min(32767, s * 32768)))
+                  for s in seg.samples])
+            segment_start = getattr(seg, 'start', None)
+            if segment_start is None:
+                segment_start = max(
+                    0, pcm_history.total_samples - len(seg.samples)
+                    - silence_samples)
+            segment_end = segment_start + len(seg.samples)
+            # VAD reports speech after it has heard enough samples. Use the
+            # completed segment's range so early speech counts too. The current
+            # chunk anchors segment_end_ts, so its timestamp must also be
+            # trusted.
+            utterance_capture_trusted &= capture_trusted and bool(capture_history) and (
+                capture_history[0][0] <= segment_start and
+                capture_history[-1][1] >= segment_end and
+                all(trusted for begin, end, trusted in capture_history
+                    if begin < segment_end and end > segment_start))
+            # `is None`, not falsy: a legitimate start_ts of 0.0 would
+            # otherwise be re-stamped.
+            if start_ts is None:
+                pre_pcm = pcm_history.pre_roll(
+                    getattr(seg, 'start', None),
+                    len(seg.samples),
+                    pre_roll_samples,
+                    silence_samples,
+                )
+                start_ts = segment_end_ts - (
+                    len(pre_pcm) + len(seg_pcm)) / 2 / SAMPLE_RATE
+                speech_buf = pre_pcm + seg_pcm
+                # Per *utterance*, not per segment: pre-roll is only prepended
+                # to the first segment of an utterance, and the later ones
+                # append to the same buffer.
+                utterance_pre_roll_bytes = len(pre_pcm)
+            else:
+                speech_buf += seg_pcm
+            end_ts = segment_end_ts
+            vad.pop()
+            _emit_utterance(segment_end_ts)
+
+    last_chunk_end_ts = 0.0
+    last_capture_trusted = False
     while not stop_evt.is_set():
         try:
             audio_item = pcm_q.get(timeout=1)
@@ -1566,7 +1740,6 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         n = len(pcm) // 2
         if n < 160:
             continue
-        import struct as _struct
         samples = _struct.unpack(f'<{n}h', pcm)
         float_samples = [s / 32768.0 for s in samples]
 
@@ -1594,71 +1767,23 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         # PcmHistory.pre_roll() rewinds by silence_samples to locate the
         # segment start in the sample domain.
         chunk_end_ts = ts + n / SAMPLE_RATE if len(audio_item) > 2 and capture_trusted else ts
+        last_chunk_end_ts = chunk_end_ts
+        last_capture_trusted = capture_trusted
         seg_end_ts = chunk_end_ts - silence_samples / SAMPLE_RATE
-        while not vad.empty():
-            seg = vad.front
-            seg_pcm = _struct.pack(f'<{len(seg.samples)}h',
-                                   *[int(max(-32768, min(32767, s * 32768))) for s in seg.samples])
-            segment_start = getattr(seg, 'start', None)
-            if segment_start is None:
-                segment_start = max(0, pcm_history.total_samples - len(seg.samples) - silence_samples)
-            segment_end = segment_start + len(seg.samples)
-            # VAD reports speech after it has heard enough samples. Use the
-            # completed segment's range so early speech counts too. The current
-            # chunk anchors seg_end_ts, so its timestamp must also be trusted.
-            utterance_capture_trusted &= capture_trusted and bool(capture_history) and (
-                capture_history[0][0] <= segment_start and
-                capture_history[-1][1] >= segment_end and
-                all(trusted for begin, end, trusted in capture_history
-                    if begin < segment_end and end > segment_start))
-            # `is None`, not falsy: a legitimate start_ts of 0.0 would
-            # otherwise be re-stamped.
-            if start_ts is None:
-                pre_pcm = pcm_history.pre_roll(
-                    getattr(seg, 'start', None),
-                    len(seg.samples),
-                    pre_roll_samples,
-                    silence_samples,
-                )
-                start_ts = seg_end_ts - (len(pre_pcm) + len(seg_pcm)) / 2 / SAMPLE_RATE
-                speech_buf = pre_pcm + seg_pcm
-                # Per *utterance*, not per segment: pre-roll is only prepended to
-                # the first segment of an utterance, and the later ones append to
-                # the same buffer.
-                utterance_pre_roll_bytes = len(pre_pcm)
-            else:
-                pre_pcm = b''
-                speech_buf += seg_pcm
-            end_ts = seg_end_ts
-            vad.pop()
+        _consume_segments(seg_end_ts, capture_trusted)
 
-            # Output the segment as an utterance
-            if len(speech_buf) > SAMPLE_RATE:  # >500ms
-                _log.info(
-                    f"[vad-worker] utterance complete, len={len(speech_buf)} bytes, "
-                    f"pre_roll_bytes={len(pre_pcm)}"
-                )
-                if save_vad_segments:
-                    _save_segment_pcm(speech_buf)
-                # 第四项是这一段开头有多少字节是 pre-roll。对 ASR 它是有益的
-                # （不吃字头），对声纹 embedding 它是污染：vad_pre_roll_ms 默认
-                # 500，而一个 1.5 秒的段里 500 毫秒是静音或别人的尾音，占三分之
-                # 一。消费侧用它把 pre-roll 剥掉再算 embedding，transcribe 仍然
-                # 吃完整的 buffer。
-                #
-                # 必须从这里传出去：speech_buf 是 pre_pcm + seg_pcm 拼好的，
-                # 父进程看不出边界在哪。不传的话，调 vad_pre_roll_ms 会改变声纹
-                # 识别率，而没有人会想到去那里找。
-                result_q.put((speech_buf,
-                              seg_end_ts if start_ts is None else start_ts,
-                              seg_end_ts if end_ts is None else end_ts,
-                              utterance_pre_roll_bytes,
-                              utterance_capture_trusted))
-                speech_buf = b''
-                start_ts = None
-                end_ts = None
-                utterance_pre_roll_bytes = 0
-                utterance_capture_trusted = True
+    # A stop can arrive while the VAD is still holding an active utterance that
+    # has not yet accumulated min_silence_duration. Without flush(), its audio
+    # dies with the worker — the 50-65 s online cases ended on exactly that
+    # 1500 ms-silence boundary. Flush the remaining active segment and emit it
+    # with the last chunk timestamp.
+    try:
+        if not vad.empty():
+            _log.info("[vad-worker] flushing active VAD segment on stop")
+        vad.flush()
+        _consume_segments(last_chunk_end_ts, last_capture_trusted)
+    except Exception as error:
+        _log.warning(f"[vad-worker] trailing VAD flush failed: {error}")
 
     _log.info("[vad-worker] process exiting")
 

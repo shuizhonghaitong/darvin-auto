@@ -88,16 +88,6 @@ MODELS = {
         "url": f"{COS_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.zip",
         "check_file": "tokens.txt",
     },
-    # R2 Mandarin winner. The runtime path only exists for an online dev host;
-    # the Jetson image bakes these exact extracted files at build time from
-    # mainland mirrors and PHANTHY_OFFLINE turns a missing copy into
-    # OfflineModelMissingError. Both file hashes are pinned in
-    # utils/bake_asr_models.py.
-    "asr_paraformer": {
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
-               "sherpa-onnx-paraformer-zh-int8-2025-10-07.tar.bz2",
-        "check_file": "tokens.txt",
-    },
     "asr_parakeet_en": {
         "url": f"{COS_BASE}/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2",
         "check_file": "tokens.txt",
@@ -765,6 +755,82 @@ def ensure_gpu_model(name: str, model_dir: str, progress_cb=None) -> dict[str, s
         raise KeyError(
             f"No GPU weight bundle named {name!r}; "
             f"available: {sorted(SHERPA_GPU_BUNDLES)}"
+        )
+    return ensure_verified_bundle(name, model_dir, bundle["base_url"],
+                                  bundle["files"], progress_cb=progress_cb)
+
+
+# ── pinned CPU ASR bundles ─────────────────────────────────────────────────
+# FireRedASR2 AED is the R4 default. It is a loose three-file ONNX export, not a
+# zip/tarball, so it uses the same size/SHA256-pinned verified-bundle path as the
+# GPU weights rather than legacy ensure_model(). The two HF mirrors are the
+# reachable copies of the upstream export from the Orin build host; the Beijing
+# COS path is kept as a third source for an operator-held mirror and is not a
+# github.com dependency. Runtime never needs any of them when PHANTHY_OFFLINE=1
+# and the Docker bake has populated the directory.
+FIRERED_ASR_REPO = "csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
+FIRERED_ASR_ALT_REPO = "ifreeking/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
+FIRERED_ASR_MODEL_NAME = "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
+FIRERED_ASR_SOURCES = (
+    f"https://hf-mirror.com/{FIRERED_ASR_REPO}/resolve/main",
+    f"https://hf-mirror.com/{FIRERED_ASR_ALT_REPO}/resolve/main/"
+    f"{FIRERED_ASR_MODEL_NAME}",
+    f"{COS_BASE}/sherpa-onnx/firered-asr2-zh-en-int8",
+)
+
+PARAFORMER_ASR_SOURCES = (
+    "https://hf-mirror.com/csukuangfj/"
+    "sherpa-onnx-paraformer-zh-int8-2025-10-07/resolve/main",
+    "https://www.modelscope.cn/models/liaowenbin/"
+    "sherpa-onnx-paraformer-zh-int8/resolve/master",
+    "https://www.modelscope.cn/models/liaowenbin/"
+    "sherpa-onnx-paraformer-zh-int8/resolve/"
+    "1dabb20ce31ab545214e60a7fb9d6f1db1b726d2",
+)
+
+SHERPA_ASR_BUNDLES = {
+    "asr_firered2": {
+        "base_url": FIRERED_ASR_SOURCES,
+        "files": {
+            "encoder.int8.onnx": {
+                "size": 817286833,
+                "sha256": "54048d66b6e8f3c80ea7ce95efe794587b0fd81d7271651d0decd3803852ae82",
+            },
+            "decoder.int8.onnx": {
+                "size": 417291928,
+                "sha256": "b840ce7196ae4a14d05ae84bbf56082b6b61ccec5610fda907dddbcea37354ff",
+            },
+            "tokens.txt": {
+                "size": 79172,
+                "sha256": "1bc613de2112d257e61a349c3e72d1b1a9cf19c33d3ca954197ad2171e5ea07b",
+            },
+        },
+    },
+    # R2 speed rollback. Same loose files the build-time bake fetches, so the
+    # online dev-host path has no GitHub archive dependency either.
+    "asr_paraformer": {
+        "base_url": PARAFORMER_ASR_SOURCES,
+        "files": {
+            "model.int8.onnx": {
+                "size": 238429929,
+                "sha256": "53813ee1d41722cc6370a571c887e6d0b391d25b8312cf714a31af85ea603812",
+            },
+            "tokens.txt": {
+                "size": 75756,
+                "sha256": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6",
+            },
+        },
+    },
+}
+
+
+def ensure_pinned_asr_model(name: str, model_dir: str, progress_cb=None) -> dict[str, str]:
+    """Ensure a size/SHA256-pinned CPU ASR bundle is present."""
+    bundle = SHERPA_ASR_BUNDLES.get(name)
+    if bundle is None:
+        raise KeyError(
+            f"No pinned ASR weight bundle named {name!r}; "
+            f"available: {sorted(SHERPA_ASR_BUNDLES)}"
         )
     return ensure_verified_bundle(name, model_dir, bundle["base_url"],
                                   bundle["files"], progress_cb=progress_cb)

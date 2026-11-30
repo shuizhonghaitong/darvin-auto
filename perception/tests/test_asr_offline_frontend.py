@@ -198,9 +198,20 @@ _WEIGHTS = os.environ.get("ASR_EVAL_WEIGHTS", "/workspace/work/models/sherpa")
 _PARAFORMER_WEIGHTS = Path(os.environ.get(
     "ASR_EVAL_PARAFORMER_WEIGHTS",
     "/workspace/work/models/r2/paraformer/sherpa-onnx-paraformer-zh-int8-2025-10-07"))
+_FIRERED_WEIGHTS = Path(os.environ.get(
+    "ASR_EVAL_FIRERED_WEIGHTS",
+    "/workspace/work/models/r2/fire_red2/"
+    "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"))
 
 
 def _link_weights(root: Path) -> None:
+    fr = root / "sherpa-onnx" / "firered-asr2-zh-en-int8"
+    fr.mkdir(parents=True, exist_ok=True)
+    for name in ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"):
+        src = _FIRERED_WEIGHTS / name
+        dst = fr / name
+        if src.is_file() and not dst.exists():
+            dst.symlink_to(src)
     pf = root / "sherpa-onnx" / "paraformer-zh"
     pf.mkdir(parents=True, exist_ok=True)
     for name in ("model.int8.onnx", "tokens.txt"):
@@ -227,13 +238,15 @@ def _link_weights(root: Path) -> None:
 
 
 @pytest.mark.skipif(
-    not (_PARAFORMER_WEIGHTS / "model.int8.onnx").is_file()
+    not (_FIRERED_WEIGHTS / "encoder.int8.onnx").is_file()
+    or not (_FIRERED_WEIGHTS / "tokens.txt").is_file()
     or not (Path(_WEIGHTS) / "silero_vad.onnx").is_file(),
     reason="baked dev weights not present (CI); measured on the dev host only")
 def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     """With PHANTHY_OFFLINE=1 and rebaked weights on disk, ASRPlugin init must
-    synchronously load the R2 Paraformer default, validate callbacks, keep the
-    measured front-end disabled, and fail the instant any weight is missing."""
+    synchronously load the R4 FireRedASR2 default, validate callbacks, keep the
+    measured HPF100 front-end enabled, and fail the instant any weight is
+    missing."""
     # Drop the module-level empty stub so the real wheel (with
     # OfflineRecognizer) is imported for this measured end-to-end case.
     monkeypatch.delitem(sys.modules, "sherpa_onnx", raising=False)
@@ -243,19 +256,41 @@ def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(asr, "MODELS_ROOT", str(tmp_path))
     monkeypatch.setenv("PHANTHY_OFFLINE", "1")
     plugin = asr.ASRPlugin(
-        {"asr_model": "paraformer-zh", "device": "cpu", "num_threads": 2,
-         "warmup": True, "frontend": {"enabled": False}}, executor=None,
+        {"asr_model": "firered-asr2-zh-en", "device": "cpu", "num_threads": 2,
+         "warmup": True,
+         "frontend": {"enabled": True, "hpf_cutoff": 100.0}}, executor=None,
     )
-    assert isinstance(plugin._adapter, asr.SherpaOnnxParaformerAdapter)
+    assert isinstance(plugin._adapter, asr.SherpaOnnxFireRedAsrAdapter)
     asr._validate_adapter_callbacks(plugin._adapter)
-    assert plugin._frontend is not None and plugin._frontend.enabled is False
+    assert plugin._frontend is not None and plugin._frontend.enabled is True
     assert asr.SPEECH_THRESH == 0.35
 
     # delete the default model's tokens -> init must raise, never download
-    os.unlink(str(tmp_path / "sherpa-onnx" / "paraformer-zh" / "tokens.txt"))
+    os.unlink(str(tmp_path / "sherpa-onnx" / "firered-asr2-zh-en-int8" / "tokens.txt"))
     with pytest.raises(OfflineModelMissingError):
         asr.ASRPlugin(
-            {"asr_model": "paraformer-zh", "device": "cpu", "num_threads": 2,
-             "warmup": False, "frontend": {"enabled": False}},
+            {"asr_model": "firered-asr2-zh-en", "device": "cpu", "num_threads": 2,
+             "warmup": False,
+             "frontend": {"enabled": True, "hpf_cutoff": 100.0}},
             executor=None,
         )
+
+
+@pytest.mark.skipif(
+    not (_PARAFORMER_WEIGHTS / "model.int8.onnx").is_file()
+    or not (Path(_WEIGHTS) / "silero_vad.onnx").is_file(),
+    reason="rollback weights not present (CI); measured on the dev host only")
+def test_paraformer_rollback_still_loads_offline(tmp_path, monkeypatch):
+    """The 49.04-scoring r3 model is not the default, but it must remain a
+    one-config-key rollback that loads from the baked files."""
+    monkeypatch.delitem(sys.modules, "sherpa_onnx", raising=False)
+    import sherpa_onnx  # real wheel required for this test
+    assert hasattr(sherpa_onnx, "OfflineRecognizer")
+    _link_weights(tmp_path)
+    monkeypatch.setattr(asr, "MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("PHANTHY_OFFLINE", "1")
+    plugin = asr.ASRPlugin(
+        {"asr_model": "paraformer-zh", "device": "cpu", "num_threads": 2,
+         "warmup": False, "frontend": {"enabled": False}}, executor=None,
+    )
+    assert isinstance(plugin._adapter, asr.SherpaOnnxParaformerAdapter)

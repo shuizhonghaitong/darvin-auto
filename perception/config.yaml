@@ -31,16 +31,18 @@ plugins:
 
   asr:
     enabled: true
-    # Matches the configSchema default. R2 objective panel on 288 real
+    # Matches the configSchema default. R4 objective panel on 288 real
     # AISHELL-1 clips (72 utterances x clean/fan@5dB/white@5dB/reverb+fan):
-    # Paraformer-zh int8 cut overall CER 7.19% -> 4.26% versus the previous
-    # SenseVoice-small int8 + HPF100 baseline, and cut clean 6.19% -> 1.81%,
-    # fan 6.00% -> 1.52%, reverb+fan 6.95% -> 3.14%. White@5dB regressed
-    # 9.62% -> 10.57%; the robot-domain fan/reverb slices are the winner and
-    # the overall net drop is 2.93 CER points. CPU only: the int8 bundle was
-    # measured and admitted, while FireRedASR2 AED failed the hard budget
-    # (1.69 GB RSS, p95 3.42 s on x86 before the Orin penalty).
-    asr_model: paraformer-zh   # paraformer-zh | x-asr-zh-en | parakeet-en | sensevoice-small
+    # FireRedASR2 AED int8 + HPF100 measured 0.62% overall CER versus 7.19%
+    # for the online SenseVoice-small int8 + HPF100 baseline (0.29% clean,
+    # 0.10% fan, 1.81% white, 0.29% reverb+fan). It preserves mixed English
+    # words and emits punctuation/ITN. Peak RSS was 1685 MB with two threads on
+    # the 288-clip panel, but a longer noisy code-switch stress run on the same
+    # sherpa-onnx 2.0.3 build reached 1824.9 MB, over 1.8 GB. The deployed
+    # 1.13.6 wheel measured 1639-1665 MB on the mixed panels; validate on Orin
+    # before assuming the x86 result transfers. Paraformer-zh remains the fast
+    # Mandarin rollback; its r3 online score was 49.04.
+    asr_model: firered-asr2-zh-en   # firered-asr2-zh-en | paraformer-zh | x-asr-zh-en | parakeet-en | sensevoice-small
     # cpu | gpu — which weights get loaded is per (model, device) in
     # plugins/asr.py ASR_MODELS. gpu needs the CUDA sherpa-onnx wheel (jetson
     # jp5.11 only) and is only offered for models where it was benchmarked and
@@ -56,15 +58,11 @@ plugins:
     device: cpu
     num_threads: 2   # cpu only; 4 buys ~1.2-1.5x. Ignored on gpu.
     # Fan-noise front-end (numpy-only DSP applied to the VAD-segmented utterance
-    # before decode). OFF for the R2 default model: HPF100 made Paraformer
-    # slightly worse overall (4.26% -> 4.60% CER) and on every non-white slice
-    # except clean, so the correct action is no front-end at all. GTCRN was
-    # worse still (6.83% overall, white 18.95%) and added ~0.41 s mean latency.
-    # The previous SenseVoice + HPF100 winner in /workspace/eval_asr_report.json
-    # remains the rollback; this switch is model-driven, not a reinterpretation
-    # of that panel. Evidence: /workspace/eval_asr_r2_report.json.
+    # before decode). ON for the R4 default: HPF100 was the measured FireRedASR2
+    # variant on every slice. GTCRN remains off (it hurt Paraformer and adds
+    # latency). Evidence: /workspace/eval_asr_r4_report.json.
     frontend:
-      enabled: false
+      enabled: true
       hpf_cutoff: 100.0
       spectral_subtraction: false
       agc: false
