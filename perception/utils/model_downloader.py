@@ -88,6 +88,15 @@ MODELS = {
         "url": f"{COS_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.zip",
         "check_file": "tokens.txt",
     },
+    # R2 Mandarin winner. The runtime path only exists for an online dev host;
+    # the Jetson image bakes this exact archive at build time and PHANTHY_OFFLINE
+    # turns a missing copy into OfflineModelMissingError. The archive's SHA256 and
+    # the two extracted file hashes are pinned in utils/bake_asr_models.py.
+    "asr_paraformer": {
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+               "sherpa-onnx-paraformer-zh-int8-2025-10-07.tar.bz2",
+        "check_file": "tokens.txt",
+    },
     "asr_parakeet_en": {
         "url": f"{COS_BASE}/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2",
         "check_file": "tokens.txt",

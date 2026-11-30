@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-plugins/asr.py — ASRPlugin: sherpa-onnx VAD + KWS + ASR pipeline.
+plugins/asr.py — ASRPlugin: sherpa-onnx VAD + offline ASR pipeline.
 
-Pipeline: Audio → ONNX VAD → KWS (wake word gate) → ASR transcription
+Pipeline: Audio → ONNX VAD → utterance ASR → optional transcript wake-word gate.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from plugins.vad_preroll import PcmHistory
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE    = 16000
-SPEECH_THRESH  = 0.5
+SPEECH_THRESH  = 0.35
 SILENCE_THRESH = 0.35
 SILENCE_FRAMES = 16
 
@@ -668,10 +668,12 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
-                # The two paraformers and zipformer-en were dropped for accuracy;
-                # REMOVED_ASR_MODELS maps a card still holding one onto its
-                # replacement rather than letting it fail to resolve.
-                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small"], "description": "ASR model (x-asr-zh-en = bilingual offline transducer with hotwords, parakeet-en = English offline CTC, noise-robust, sensevoice-small = multilingual offline)", "default": "sensevoice-small", "scope": "shared"},
+                # The two old bilingual paraformers and zipformer-en were dropped
+                # for accuracy; REMOVED_ASR_MODELS maps a card still holding one
+                # onto its replacement rather than letting it fail to resolve.
+                # paraformer-zh is the R2 measured winner for Mandarin: its CER
+                # beat SenseVoice-small on clean, fan-noise and reverb slices.
+                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "paraformer-zh"], "description": "ASR model (paraformer-zh = Mandarin offline SOTA, measured default; sensevoice-small = multilingual fallback; x-asr-zh-en = bilingual transducer with hotwords; parakeet-en = English offline CTC, noise-robust)", "default": "paraformer-zh", "scope": "shared"},
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
                 # field for the rest rather than offering a choice that would be
@@ -694,7 +696,7 @@ TOOLS = [
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
                 "asr_kws_keyword": {"type": "string", "description": "唤醒词文本（如'小范小范'、'little fancy'）", "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
                 "asr_kws_threshold": {"type": "number", "description": "音素匹配阈值（0-1，越小越严格，推荐0.3）", "default": 0.3, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
-                "vad_threshold": {"type": "number", "description": "VAD speech threshold (0-1, higher = stricter)", "default": 0.5, "scope": "shared"},
+                "vad_threshold": {"type": "number", "description": "VAD speech threshold (0-1, higher = stricter)", "default": 0.35, "scope": "shared"},
                 "vad_silence_ms":{"type": "integer", "description": "Silence duration (ms) before sentence end", "default": 400, "scope": "shared"},
                 "vad_pre_roll_ms":{"type": "integer", "description": "Audio retained before detected speech (ms)", "default": 500, "scope": "shared"},
                 # 默认开，理由是两种失败的代价不对称：开着而操作员不想要，结果只是
@@ -926,6 +928,69 @@ class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
         return result.text.strip(), tags, alignment
 
 
+class SherpaOnnxParaformerAdapter(ASRAdapter):
+    """Offline Paraformer-zh (Mandarin) via sherpa-onnx's native runtime.
+
+    R2 selection evidence (`/workspace/eval_asr_r2_report.json`): on 72 AISHELL-1
+    utterances × clean/fan-5dB/white-5dB/reverb+fan, Paraformer-zh int8 cut overall
+    CER from 7.19% (SenseVoice-small int8 + HPF100) to 4.26% with no front-end.
+    It was also faster (p95 0.253 s vs 0.568 s) and stayed below 500 MB RSS. The
+    stronger FireRedASR2-AED result was rejected on the hard budget: 1.69 GB RSS
+    and p95 3.415 s on x86 before the usual Orin penalty.
+
+    Paraformer is Mandarin-only, but the robot ASR contest is Mandarin. The
+    multilingual SenseVoice entry remains registered as a rollback.
+    """
+
+    def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
+        from utils.onnx_provider import pick_weights, provider_for_device
+
+        import sherpa_onnx
+        # cpu-only today. Keeping the device-ordered name search makes a
+        # hand-assembled GPU directory fail at the provider boundary rather than
+        # on a missing filename, should that pair ever be measured.
+        names = ("model.fp16.onnx", "model.onnx", "model.int8.onnx") \
+            if device == "gpu" else \
+            ("model.int8.onnx", "model.onnx")
+        model_path = pick_weights(model_dir, *names)
+        tokens_path = os.path.join(model_dir, "tokens.txt")
+        provider = provider_for_device(device, (model_path,))
+
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_paraformer(
+            paraformer=model_path,
+            tokens=tokens_path,
+            num_threads=num_threads,
+            provider=provider,
+        )
+        log.info(f"[asr] sherpa-onnx paraformer adapter loaded: model={model_path}, "
+                 f"device={device}, provider={provider}")
+
+    def transcribe(self, wav_bytes: bytes, language: str) -> str:
+        return self.transcribe_aligned(wav_bytes, language)[0]
+
+    def transcribe_aligned(self, wav_bytes: bytes, language: str,
+                           include_emotion: bool = False) -> tuple[str, dict, dict]:
+        import io as _io, wave as _wave
+        with _wave.open(_io.BytesIO(wav_bytes)) as wf:
+            pcm = wf.readframes(wf.getnframes())
+        n = len(pcm) // 2
+        samples = struct.unpack(f'<{n}h', pcm)
+        float_samples = [s / 32768.0 for s in samples]
+        # Paraformer's final token can be cut when the clip ends on an abrupt
+        # boundary. The measured 0.5 s tail costs nothing material for a
+        # non-autoregressive model and removed the truncation seen in the panel.
+        float_samples += [0.0] * int(SAMPLE_RATE * 0.5)
+
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, float_samples)
+        self._recognizer.decode_streams([stream])
+        result = stream.result
+        alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
+                     'timestamps': list(getattr(result, 'timestamps', ()) or ()),
+                     'duration_s': n / SAMPLE_RATE}
+        return result.text.strip(), {}, alignment
+
+
 class SherpaOnnxNemoCtcAdapter(ASRAdapter):
     """Offline NeMo FastConformer CTC (English-only Parakeet).
 
@@ -1062,6 +1127,17 @@ ASR_MODELS = {
                     "dir": "/models/sherpa-onnx/parakeet-en-gpu"},
         },
     },
+    "paraformer-zh": {
+        "label": "Paraformer zh INT8 (Mandarin offline, R2 winner)",
+        "adapter": SherpaOnnxParaformerAdapter,
+        "devices": {
+            # No gpu entry: only the int8 bundle was measured and admitted here.
+            # R2 CPU numbers on the 288-clip AISHELL panel were 4.26% CER,
+            # 489 MB peak RSS, 0.171 s mean / 0.253 s p95 latency.
+            "cpu": {"download": "asr_paraformer", "dtype": "int8",
+                    "dir": "/models/sherpa-onnx/paraformer-zh"},
+        },
+    },
     "sensevoice-small": {
         "label": "SenseVoice Small (zh+en+ja+ko+yue)",
         "adapter": SherpaOnnxSenseVoiceAdapter,
@@ -1090,17 +1166,16 @@ ASR_MODELS = {
     },
 }
 
-DEFAULT_ASR_MODEL = "sensevoice-small"
+DEFAULT_ASR_MODEL = "paraformer-zh"
 
 # Models that used to be in the registry, and what a card configured for one
 # now gets instead.
 #
-# paraformer-zh-en / paraformer-offline / zipformer-en were dropped for
-# accuracy, not for size or speed. The two bilingual paraformers are strictly
-# worse than sensevoice-small on the same audio, and zipformer-en is
-# LibriSpeech — 960 h of clean read speech, the wrong distribution for a
-# microphone that always carries cooling-fan noise, which is exactly what
-# parakeet-en was added for.
+# paraformer-zh-en / paraformer-offline were the old bilingual packages. They
+# are mapped to the new Mandarin Paraformer instead of being left dangling;
+# zipformer-en maps to the noise-robust English Parakeet entry. The R2 panel
+# measured the new `paraformer-zh` bundle separately and it beat SenseVoice-small
+# on overall/clean/fan/reverb CER, so the old aliases now point forward, not back.
 #
 # This map is not optional politeness. A card's `asr_model` lives in
 # agent-core's config DB on each robot, so an upgrade cannot rewrite it; a
@@ -1108,8 +1183,8 @@ DEFAULT_ASR_MODEL = "sensevoice-small"
 # card comes up `state: error` after the next restart, on every deployment that
 # had picked one. Resolve instead, and say so in the log.
 REMOVED_ASR_MODELS = {
-    "paraformer-zh-en":   "sensevoice-small",
-    "paraformer-offline": "sensevoice-small",
+    "paraformer-zh-en":   "paraformer-zh",
+    "paraformer-offline": "paraformer-zh",
     "zipformer-en":       "parakeet-en",
 }
 

@@ -132,6 +132,8 @@ def test_asr_models_supporting():
     assert "parakeet-en" in asr.asr_models_supporting("gpu")
     # Measured 0.80x on CUDA — deliberately absent.
     assert "x-asr-zh-en" not in asr.asr_models_supporting("gpu")
+    # Only the int8 CPU bundle was measured/admitted for the R2 default.
+    assert "paraformer-zh" not in asr.asr_models_supporting("gpu")
     assert asr.asr_models_supporting("cpu") == sorted(asr.ASR_MODELS)
 
 
@@ -223,7 +225,8 @@ def _plugin_with(monkeypatch, model, device):
 # ── removed models ───────────────────────────────────────────────────────────
 #
 # paraformer-zh-en, paraformer-offline and zipformer-en were dropped for
-# accuracy. A card's `asr_model` lives in agent-core's config DB on each robot,
+# accuracy; the first two now forward to the measured Mandarin paraformer-zh.
+# A card's `asr_model` lives in agent-core's config DB on each robot,
 # so the upgrade cannot rewrite it — without an alias, every deployment that had
 # picked one comes up `state: error` after the next restart.
 

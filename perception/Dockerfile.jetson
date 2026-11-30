@@ -591,19 +591,29 @@ COPY perception/deploy/    /deploy/
 # ── Offline ASR weights (competition hard lesson: NO runtime downloads) ─────
 # The robot has no reliable egress: the previous board's containers died with
 # exit 1 whenever the ASR card fetched a weight at start. Every weight the
-# asr card can need (SenseVoice-small int8 + Silero VAD + optional GT-CRN) is
-# therefore downloaded AT BUILD TIME into a fixed image-internal directory —
-# /opt/phanthy/asr_models, deliberately NOT the host-mounted /models, which a
-# fresh robot mount would shadow — and PHANTHY_OFFLINE makes the runtime
-# downloader fail fast instead of touching the network.
+# asr card can need is therefore downloaded AT BUILD TIME into a fixed
+# image-internal directory — /opt/phanthy/asr_models, deliberately NOT the
+# host-mounted /models, which a fresh robot mount would shadow — and
+# PHANTHY_OFFLINE makes the runtime downloader fail fast instead of touching
+# the network.
+#
+# R2 default is Paraformer-zh int8 + Silero VAD at threshold 0.35, with the DSP
+# front-end OFF: on the 288-clip AISHELL panel that combination measured 4.26%
+# CER versus 7.19% for SenseVoice-small int8 + HPF100, and it was faster. The
+# int8 Paraformer bundle and every extracted file are pinned by size + SHA256
+# in utils/bake_asr_models.py. SenseVoice-small int8, Silero VAD and GT-CRN are
+# still baked: SenseVoice is the rollback, GT-CRN remains the optional
+# measured-and-rejected experiment. Nothing is fetched at runtime.
 #
 # The next two RUN layers close the readiness loop:
-#   1. bake: fetch + unpack the exact bundles utils/model_downloader.py would
-#      download, so image bytes == runtime bytes;
-#   2. assert: on this JetPack line's Python, import sherpa-onnx and the
-#      numpy-only front-end, load the baked recognizer and run one silent
-#      inference. A corrupt or incompatible weight fails the BUILD, not the
-#      robot.
+#   1. bake: fetch + hash-verify + unpack the exact bundles the runtime registry
+#      names, so image bytes == runtime bytes;
+#   2. assert: on this JetPack line's Python, load the baked Paraformer
+#      recognizer via OfflineRecognizer.from_paraformer and run one silent
+#      inference, assert the SenseVoice rollback files exist, and assert the
+#      shipped config is asr_model=paraformer-zh, frontend.enabled=false and
+#      vad.threshold=0.35. A corrupt/incompatible weight or config drift fails
+#      the BUILD, not the robot.
 ENV PHANTHY_MODELS_DIR=/opt/phanthy/asr_models
 ENV PHANTHY_OFFLINE=1
 ENV ASR_PLUGIN=asr

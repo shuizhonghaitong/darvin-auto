@@ -1,6 +1,6 @@
 """
 Offline-ASR invariants for the robot ASR card (competition 244, run
-agent-c4244261130000000000000244) — no hardware or network needed.
+agent-c4244261130000000000000245) — no hardware or network needed.
 
 Run from the repo root:
     python -m pytest perception/tests -q
@@ -11,7 +11,7 @@ These lock in the B-board lessons:
   2. PHANTHY_MODELS_DIR rebases historical /models/... paths so the card
      loads image-baked weights instead of the host-mounted /models;
   3. the numpy-only audio front-end is length-preserving, never raises,
-     and degrades to a logged no-op on failure;
+     and degrades to a logged no-op on failure (it ships disabled in R2);
   4. ASRPlugin init validates the loaded adapter's transcribe contract;
   5. _ASRNode refuses to report started while ROS2 I/O is unregistered.
 """
@@ -195,11 +195,21 @@ def test_asr_node_carries_shared_frontend():
 # ── 6. end-to-end offline plugin init (measured on this host; skipped in CI) ──
 
 _WEIGHTS = os.environ.get("ASR_EVAL_WEIGHTS", "/workspace/work/models/sherpa")
+_PARAFORMER_WEIGHTS = Path(os.environ.get(
+    "ASR_EVAL_PARAFORMER_WEIGHTS",
+    "/workspace/work/models/r2/paraformer/sherpa-onnx-paraformer-zh-int8-2025-10-07"))
 
 
 def _link_weights(root: Path) -> None:
+    pf = root / "sherpa-onnx" / "paraformer-zh"
+    pf.mkdir(parents=True, exist_ok=True)
+    for name in ("model.int8.onnx", "tokens.txt"):
+        src = _PARAFORMER_WEIGHTS / name
+        dst = pf / name
+        if src.is_file() and not dst.exists():
+            dst.symlink_to(src)
     sv = root / "sherpa-onnx" / "sensevoice"
-    (sv).mkdir(parents=True, exist_ok=True)
+    sv.mkdir(parents=True, exist_ok=True)
     for name in ("model.int8.onnx", "tokens.txt"):
         src = Path(_WEIGHTS) / "sensevoice" / name
         dst = sv / name
@@ -207,18 +217,23 @@ def _link_weights(root: Path) -> None:
             dst.symlink_to(src)
     vad = root / "sherpa-onnx" / "vad"
     vad.mkdir(parents=True, exist_ok=True)
-    src = Path(_WEIGHTS) / "silero_vad.onnx"
-    if src.is_file() and not (vad / "silero_vad.onnx").exists():
-        (vad / "silero_vad.onnx").symlink_to(src)
+    denoise = root / "sherpa-onnx" / "denoise"
+    for name, parent in (("silero_vad.onnx", vad), ("gtcrn_simple.onnx", denoise)):
+        parent.mkdir(parents=True, exist_ok=True)
+        src = Path(_WEIGHTS) / name
+        dst = parent / name
+        if src.is_file() and not dst.exists():
+            dst.symlink_to(src)
 
 
 @pytest.mark.skipif(
-    not (Path(_WEIGHTS) / "sensevoice" / "model.int8.onnx").is_file(),
+    not (_PARAFORMER_WEIGHTS / "model.int8.onnx").is_file()
+    or not (Path(_WEIGHTS) / "silero_vad.onnx").is_file(),
     reason="baked dev weights not present (CI); measured on the dev host only")
 def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     """With PHANTHY_OFFLINE=1 and rebaked weights on disk, ASRPlugin init must
-    load the recognizer synchronously, validate callbacks, build the shared
-    front-end, and fail the instant any weight is missing (no download)."""
+    synchronously load the R2 Paraformer default, validate callbacks, keep the
+    measured front-end disabled, and fail the instant any weight is missing."""
     # Drop the module-level empty stub so the real wheel (with
     # OfflineRecognizer) is imported for this measured end-to-end case.
     monkeypatch.delitem(sys.modules, "sherpa_onnx", raising=False)
@@ -228,19 +243,19 @@ def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(asr, "MODELS_ROOT", str(tmp_path))
     monkeypatch.setenv("PHANTHY_OFFLINE", "1")
     plugin = asr.ASRPlugin(
-        {"asr_model": "sensevoice-small", "device": "cpu", "num_threads": 2,
-         "warmup": True},
-        executor=None,
+        {"asr_model": "paraformer-zh", "device": "cpu", "num_threads": 2,
+         "warmup": True, "frontend": {"enabled": False}}, executor=None,
     )
-    assert plugin._adapter is not None
+    assert isinstance(plugin._adapter, asr.SherpaOnnxParaformerAdapter)
     asr._validate_adapter_callbacks(plugin._adapter)
-    assert plugin._frontend is not None and plugin._frontend.enabled is True
+    assert plugin._frontend is not None and plugin._frontend.enabled is False
+    assert asr.SPEECH_THRESH == 0.35
 
-    # delete one baked weight -> init must raise, never download
-    os.unlink(str(tmp_path / "sherpa-onnx" / "sensevoice" / "tokens.txt"))
-    with pytest.raises(Exception, match="OfflineModelMissingError|tokens"):
+    # delete the default model's tokens -> init must raise, never download
+    os.unlink(str(tmp_path / "sherpa-onnx" / "paraformer-zh" / "tokens.txt"))
+    with pytest.raises(OfflineModelMissingError):
         asr.ASRPlugin(
-            {"asr_model": "sensevoice-small", "device": "cpu", "num_threads": 2,
-             "warmup": False},
+            {"asr_model": "paraformer-zh", "device": "cpu", "num_threads": 2,
+             "warmup": False, "frontend": {"enabled": False}},
             executor=None,
         )

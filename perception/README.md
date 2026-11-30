@@ -85,8 +85,8 @@ source. Keep that name — renaming the driver output breaks the binding.
 Direction payloads appear in the monitor as plain data; they are not rendered
 as JSON.
 
-SenseVoice, Parakeet and X-ASR retain the recognizer's token timestamps from
-the same decode. ASR maps the matched wake word's text boundary to a timed
+SenseVoice, Paraformer, Parakeet and X-ASR retain the recognizer's token
+timestamps from the same decode. ASR maps the matched wake word's text boundary to a timed
 token and adds its offset to the utterance's capture start before selecting
 direction windows. This supports filler and other speech before a custom wake
 word. Token timing must be finite, ordered, inside the original audio, and
@@ -133,7 +133,7 @@ The VAD parameters can be adjusted per ASR canvas card via the instance config (
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| `vad_threshold` | `0.5` | Speech probability threshold (0–1). Raise to `0.7`–`0.85` in noisy environments (e.g. robot motor noise). |
+| `vad_threshold` | `0.35` | Speech probability threshold (0–1). R2 long-audio sweep on a 41.2 s reverb+fan clip kept 31.65 s of speech at 0.35 versus 25.80 s at 0.50 and measured 13.40% vs 22.68% CER; a fan-only clip produced zero segments at every threshold. Raise toward `0.7`–`0.85` only if a real robot's noise floor starts triggering the VAD. |
 | `vad_silence_ms` | `400` | Silence duration (ms) required before an utterance is considered complete. |
 | `vad_pre_roll_ms` | `500` | Audio retained from *before* the VAD tripped. Recovers clipped word onsets — without it the first syllable is often missing, which costs wake-word recall. |
 
@@ -1464,20 +1464,58 @@ just a different provider string.
 
 | `asr_model` | `device: cpu` | `device: gpu` | gpu speed-up |
 |-------------|---------------|---------------|--------------|
-| `sensevoice-small` (default) | int8, 228 MB | **fp16, 448 MB** | **3.4x** per utterance ⚠️ |
+| `paraformer-zh` (default) | int8, 227 MB | — not offered | measured CPU-only |
+| `sensevoice-small` | int8, 228 MB | **fp16, 448 MB** | **3.4x** per utterance ⚠️ |
 | `x-asr-zh-en` | int8 + fp32 | — not offered | 0.80x, i.e. slower |
 | `parakeet-en` | int8, 104 MB | **fp32, 437 MB** | **4.9x** long / **2.0x** short |
+
+### R2 model selection: Paraformer-zh int8
+
+R2 replaced the previous `sensevoice-small` + HPF100 default with
+`sherpa-onnx-paraformer-zh-int8-2025-10-07` and **disabled the DSP front-end**.
+`config.yaml` ships `asr_model: paraformer-zh`, `frontend.enabled: false` and
+`vad.threshold: 0.35`. The model and all baked files are pinned by size + SHA256
+in `utils/bake_asr_models.py`; `SenseVoice-small` int8 remains baked as rollback.
+
+The objective panel used 72 unique AISHELL-1 utterances from four speakers ×
+four conditions (clean, fan@5 dB, white@5 dB, reverb+fan@5 dB) = 288 clips, with
+one 41.223 s reverb+fan long clip for segmentation stability. Measurements were
+on an x86_64 dev host (`sherpa-onnx` 2.0.3, `num_threads=2`), not yet on the
+Orin; ARM64 latency/RSS validation remains a pre-submit risk even though the
+selected candidate is far below the hard limits:
+
+| scheme | overall CER | clean | fan5 | white5 | reverb+fan | peak RSS | mean / p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SenseVoice + HPF100 (old) | 7.19% | 6.19% | 6.00% | 9.62% | 6.95% | 411.5 MB | 0.379 / 0.568 s |
+| Paraformer + HPF100 | 4.60% | 2.00% | 1.71% | 11.43% | 3.24% | 506.8 MB | 0.313 / 0.478 s |
+| **Paraformer, no front-end** | **4.26%** | **1.81%** | **1.52%** | 10.57% | **3.14%** | **489 MB** | **0.171 / 0.253 s** |
+| Paraformer + HPF + GTCRN | 6.83% | 1.91% | 2.29% | 18.95% | 4.19% | 489.9 MB | 0.580 / 0.879 s |
+| FireRedASR2 AED int8 + HPF | 0.62% | 0.29% | 0.10% | 1.81% | 0.29% | 1685 MB | 2.199 / 3.415 s |
+| FireRedASR2 CTC int8 | 4.45% | 3.43% | 3.52% | 7.05% | 3.81% | 1005.6 MB | 1.483 / 2.297 s |
+
+The AED model has the best CER but is rejected: 1685 MB peak RSS leaves no
+safety margin for two instances on an 8 GB Orin, and p95 already exceeds 3 s on
+x86 before any Orin penalty. Its CTC variant stays inside RSS but is slower and
+worse overall than Paraformer. GTCRN hurts clean/white CER and adds latency, so
+it stays optional and off. HPF100 also makes Paraformer worse overall than no
+front-end, hence the `frontend.enabled: false` default.
+
+On the long clip the 0.35 VAD threshold produced 5 segments / 31.652 s speech /
+13.40% CER at 1.519 s, versus 25.796 s / 22.68% at 0.50; duplicate-5-gram rate
+was 0.0. The fan-only stress input produced zero speech segments at 0.35, 0.50,
+0.65 and 0.80, so the looser threshold did not start decoding the noise floor in
+this panel. Full evidence: `/workspace/eval_asr_r2_report.json`.
 
 ### Removed models
 
 `paraformer-zh-en`, `paraformer-offline` and `zipformer-en` were dropped from the
-registry for accuracy. The two bilingual paraformers were worse than
-`sensevoice-small` on the same audio; `zipformer-en` is LibriSpeech — 960 h of
-clean read audiobook speech — which is the wrong distribution for a robot whose
-microphone always carries cooling-fan noise.
+registry for accuracy. The two old bilingual paraformers are now mapped forward
+to the measured Mandarin `paraformer-zh`; `zipformer-en` is LibriSpeech — 960 h
+of clean read audiobook speech — which is the wrong distribution for a robot
+whose microphone always carries cooling-fan noise.
 
 `REMOVED_ASR_MODELS` in `plugins/asr.py` maps each of them onto a replacement
-(the paraformers → `sensevoice-small`, `zipformer-en` → `parakeet-en`) and logs a
+(the old paraformers → `paraformer-zh`, `zipformer-en` → `parakeet-en`) and logs a
 warning. That map is not politeness: a card's `asr_model` lives in agent-core's
 config DB **on each robot**, so an upgrade cannot rewrite it. A removed name that
 resolves to nothing makes `config` return an error and the card comes up
