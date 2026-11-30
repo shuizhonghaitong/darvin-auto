@@ -223,10 +223,22 @@ def _build_ocr_adapter(cfg: dict, on_status=None) -> RapidOCRAdapter:
     provider = cfg.get('provider', 'rapidocr')
     if provider == 'onnx':
         from plugins.ocr_onnx import OnnxOCRAdapter, ensure_onnx_models
-        from utils.model_progress import fetch_status
         options = _adapter_options(cfg)
-        progress_cb, _ = fetch_status(on_status, "ppocrv4-onnx")
-        ensure_onnx_models(options["model_dir"], progress_cb=progress_cb)
+        # Text-only status callback: the ONNX bundle is baked in, there is no
+        # download, so fetch_status's (pct, mb_done, mb_total) progress
+        # callback does not apply. Passing it here raised TypeError inside
+        # ensure_onnx_models and killed the whole load (online 0/54, task
+        # 767375b83b311f2a852f72992ddfd92c) — the subscriber was never
+        # created and every case timed out.
+        def _status(text):
+            if on_status is None:
+                return
+            try:
+                on_status(text)
+            except Exception:
+                log.debug("[ocr] onnx status callback failed: %s", text)
+
+        ensure_onnx_models(options["model_dir"], progress_cb=_status)
         return OnnxOCRAdapter(**options)
     if provider != 'rapidocr':
         raise ValueError(f"unsupported OCR provider: {provider}")
@@ -488,9 +500,45 @@ class OCRPlugin:
             f"[ocr] plugin init: provider={plugin_cfg.get('provider')}, "
             f"language={self._language}"
         )
+        if plugin_cfg.get("provider", "rapidocr") == "onnx":
+            # The ONNX bundle is baked into the image (offline_strict): the
+            # load is a few seconds of pure CPU work with nothing to
+            # download, so start it at init instead of on the first MCP
+            # start. The benchmark publishes its one-shot camera frame ~8s
+            # after that start (volatile QoS — a frame missed is gone), and a
+            # subscriber that appears after the publish cannot catch up. A
+            # ready adapter makes start() create the node and its
+            # subscription synchronously, inside the MCP call. The rapidocr
+            # (TensorRT) path keeps upstream's lazy first-start behaviour.
+            with self._state_lock:
+                self._spawn_loader_locked()
 
     def get_tools(self) -> list:
         return TOOLS
+
+    def readiness(self) -> tuple:
+        """``(http_status, info)`` for the platform ``/ready`` probe.
+
+        The onnx provider preloads at init, so by the time the HTTP server
+        is serving the adapter must be on its way: ``ready`` means the OCR
+        instance a benchmark start will create is immediately live, and any
+        other state (``error`` — the load failed and will keep failing;
+        ``idle``/``loading``) means a start racing this probe could miss
+        the first camera frame. Report 503 with the error rather than fake
+        a 200: a silent 200 is exactly how the 0/54 run hid its loader
+        crash. Providers that load lazily (rapidocr/TRT) are not gated —
+        their upstream contract is readiness at first start, not at boot.
+        """
+        with self._state_lock:
+            provider = self._plugin_cfg.get("provider", "rapidocr")
+            state = self._adapter_state
+            error = self._load_error
+        info = {"adapter_state": state}
+        if provider == "onnx" and state != "ready":
+            if error:
+                info["error"] = error
+            return 503, info
+        return 200, info
 
     # ── background loader (single-flight) ────────────────────────────────
 

@@ -19,12 +19,15 @@ pixels and items are returned in reconstructed reading order.
 """
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 _KEYS_PATH = Path(__file__).resolve().parent / "ppocrv4_keys.txt"
 
@@ -349,18 +352,45 @@ _REQUIRED_ONNX = (
 )
 
 
+def _report(progress_cb, text: str) -> None:
+    """Emit one status line; a broken callback must never abort the load.
+
+    Online 0/54 (task 767375b83b311f2a852f72992ddfd92c): this function's
+    caller passed ``fetch_status``'s 3-argument download-progress callback
+    where a text callback was expected; the ``TypeError`` killed the
+    background adapter loader, so the OCR ROS2 node was never created and
+    no subscriber ever appeared. Status lines are cosmetic — swallow
+    their failures (log at debug, like ``model_progress.fetch_status``
+    itself) while every real initialisation error keeps propagating.
+    """
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(text)
+    except TypeError:
+        log.exception(
+            "OCR status callback rejected %r (wrong-arity callback); "
+            "continuing without status lines", text)
+    except Exception:
+        log.debug("OCR status callback failed for %r", text)
+
+
 def ensure_onnx_models(model_dir: str, progress_cb=None) -> Path:
     """Guarantee the three PP-OCRv4 ONNX graphs exist in ``model_dir``.
 
     Fully offline: verifies the baked weights, and if absent copies them from
     the locally installed ``rapidocr_onnxruntime`` package. Never downloads and
     never degrades silently — a missing bundle raises (fail fast).
+
+    ``progress_cb`` is a **text-only** callback, ``Callable[[str], None]``:
+    there is no download, so there are no bytes to report a percentage of.
+    (``utils.model_progress.fetch_status`` returns a ``(pct, mb_done,
+    mb_total)`` callback — do not pass that one here; see ``_report``.)
     """
     root = Path(model_dir)
     have = [name for name in _REQUIRED_ONNX if (root / name).is_file()]
     if len(have) == len(_REQUIRED_ONNX):
-        if progress_cb is not None:
-            progress_cb("OCR ONNX models present (offline)")
+        _report(progress_cb, "OCR ONNX models present (offline)")
         return root
     src = _package_models_dir()
     if src is not None and src.is_dir():
@@ -368,8 +398,7 @@ def ensure_onnx_models(model_dir: str, progress_cb=None) -> Path:
         for name in _REQUIRED_ONNX:
             dst = root / name
             if not dst.is_file() and (src / name).is_file():
-                if progress_cb is not None:
-                    progress_cb(f"staging OCR ONNX model: {name}")
+                _report(progress_cb, f"staging OCR ONNX model: {name}")
                 import shutil
 
                 shutil.copyfile(str(src / name), str(dst))

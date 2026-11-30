@@ -821,3 +821,181 @@ def test_start_without_a_topic_comes_up_on_demand(ocr):
     assert node._output_topic == ocr_plugin.DEFAULT_OUTPUT_TOPIC
     assert node.subscriptions == []          # nothing to subscribe to
     assert set(plugin._nodes) == {"_default"}
+
+
+# ── ONNX provider: real wiring (the 0/54 online failure class) ─────────────
+# task 767375b83b311f2a852f72992ddfd92c: _build_ocr_adapter passed
+# fetch_status's (pct, mb_done, mb_total) progress callback into
+# ensure_onnx_models, which called it with one text argument -> TypeError in
+# the background loader -> adapter_state=error -> the OCR ROS2 node was never
+# created -> no subscriber -> 54/54 benchmark cases timed out. These tests
+# exercise the REAL adapter build (no _build_ocr_adapter monkeypatch).
+
+def _onnx_env():
+    """(models_dir, skip_reason) for a real OnnxOCRAdapter build."""
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        return None, "onnxruntime not installed"
+    try:
+        import rapidocr_onnxruntime as roc
+        from pathlib import Path
+        models = Path(roc.__file__).resolve().parent / "models"
+        need = {"ch_PP-OCRv4_det_infer.onnx",
+                "ch_PP-OCRv4_rec_infer.onnx",
+                "ch_ppocr_mobile_v2.0_cls_infer.onnx"}
+        if not need <= {p.name for p in models.glob("*.onnx")}:
+            return None, "rapidocr_onnxruntime models absent"
+        return str(models), None
+    except ImportError:
+        return None, "rapidocr_onnxruntime not installed"
+
+
+def test_onnx_build_ocr_adapter_real_wiring():
+    models, why = _onnx_env()
+    if why:
+        pytest.skip(why)
+    import plugins.ocr_onnx as ocr_onnx
+    from utils.model_progress import fetch_status  # noqa: F401 (import check)
+    sinks = []
+    adapter = ocr_plugin._build_ocr_adapter(
+        {"provider": "onnx", "model_dir": models}, on_status=sinks.append)
+    try:
+        assert sinks, "the live on_status sink received no status line"
+        assert isinstance(adapter, ocr_onnx.OnnxOCRAdapter)
+    finally:
+        adapter.close()
+
+
+def test_onnx_build_ocr_adapter_without_status_sink():
+    models, why = _onnx_env()
+    if why:
+        pytest.skip(why)
+    adapter = ocr_plugin._build_ocr_adapter(
+        {"provider": "onnx", "model_dir": models})  # on_status=None
+    try:
+        assert adapter is not None
+    finally:
+        adapter.close()
+
+
+def test_ensure_onnx_models_tolerates_fetch_status_callback():
+    """Regression: a 3-arg fetch_status callback must not kill the load."""
+    models, why = _onnx_env()
+    if why:
+        pytest.skip(why)
+    import plugins.ocr_onnx as ocr_onnx
+    from pathlib import Path
+    from utils.model_progress import fetch_status
+    sinks = []
+    progress_cb, _stage = fetch_status(sinks.append, "assert")
+    got = ocr_onnx.ensure_onnx_models(models, progress_cb=progress_cb)
+    assert got == Path(models)
+
+
+def test_ensure_onnx_models_missing_bundle_raises(tmp_path, monkeypatch):
+    import plugins.ocr_onnx as ocr_onnx
+    # no installed package to stage from: the fail-fast raise must remain
+    monkeypatch.setattr(ocr_onnx, "_package_models_dir", lambda: None)
+    with pytest.raises(FileNotFoundError):
+        ocr_onnx.ensure_onnx_models(str(tmp_path / "nope"),
+                                    progress_cb=lambda text: None)
+
+
+def test_onnx_provider_preloads_adapter_at_init(monkeypatch):
+    builder = _BuilderProbe(delay=0.05)
+    plugin, executor, _ = _make_plugin(
+        monkeypatch, builder, cfg={"provider": "onnx"})
+    assert _wait_until(lambda: plugin._adapter_state == "ready"), \
+        "onnx provider must start its (offline) load at init"
+    assert builder.calls == 1
+    plugin.dispatch("ocr", {"action": "stop"})
+
+
+def test_rapidocr_provider_does_not_preload(ocr):
+    plugin, executor, builder = ocr
+    assert builder.calls == 0, "rapidocr keeps upstream's lazy first-start load"
+    assert plugin._adapter_state == "idle"
+
+
+def test_readiness_gates_on_adapter_state(monkeypatch):
+    builder = _BuilderProbe(delay=0.05)
+    plugin, executor, _ = _make_plugin(
+        monkeypatch, builder, cfg={"provider": "onnx"})
+    assert _wait_until(lambda: plugin._adapter_state == "ready")
+    code, info = plugin.readiness()
+    assert code == 200 and info["adapter_state"] == "ready"
+    plugin.dispatch("ocr", {"action": "stop"})
+
+    # error state: 503 + the error text, never a fake 200
+    with plugin._state_lock:
+        plugin._adapter_state = "error"
+        plugin._load_error = "adapter load failed: boom"
+    code, info = plugin.readiness()
+    assert code == 503
+    assert info["adapter_state"] == "error"
+    assert "boom" in info["error"]
+
+    # rapidocr provider is not boot-gated (lazy upstream contract)
+    lazy, lazy_exec, _ = _make_plugin(monkeypatch)
+    assert lazy._adapter_state == "idle"
+    code, info = lazy.readiness()
+    assert code == 200
+
+
+def test_mcp_start_to_publisher_e2e_payload_contract(ocr):
+    """MCP start -> subscriber registered -> image callback -> publisher out.
+
+    End-to-end over the fake ROS layer, asserting the full published field
+    contract (CHG-11): text / items[text,bbox,score,height,prominence,line] /
+    timestamp / language / image_size.
+    """
+    from PIL import Image
+
+    class _FixedAdapter:
+        def recognize(self, image_bytes, language="zh"):
+            return [{"text": "hello 世界", "bbox": [10, 20, 110, 60],
+                     "score": 0.97}]
+
+        def close(self):
+            pass
+
+    plugin, executor, builder = ocr
+    # reuse the plugin's loader machinery but hand it our fixed adapter
+    with plugin._state_lock:
+        plugin._adapter = _FixedAdapter()
+        plugin._adapter_state = "ready"
+
+    topic = "/benchmark/camera/image/imgrec_local_6"
+    result = plugin.dispatch("ocr", {"action": "start", "input_topic": topic})
+    assert _wait_until(lambda: len(executor.nodes) == 1
+                       and executor.nodes[0].state == "running")
+    node = executor.nodes[0]
+    assert result["state"] == "running"
+    assert node.subscriptions[0].topic == topic
+    assert node.subscriptions[0].qos is CAMERA_QOS
+    assert node.publishers[0].topic == topic + "/ocr"
+
+    img = Image.new("RGB", (320, 120), (255, 255, 255))
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    node.subscriptions[0].callback(_FakeCompressedImage(buf.getvalue()))
+
+    assert _wait_until(lambda: len(node.publishers[0].messages) >= 1)
+    payload = json.loads(node.publishers[0].messages[-1])
+    for field in ("text", "items", "timestamp", "language", "image_size"):
+        assert field in payload, f"published payload missing {field}"
+    assert payload["image_size"] == [320, 120]
+    assert payload["language"] == "zh"
+    item = payload["items"][0]
+    for field in ("text", "bbox", "score", "height", "prominence", "line"):
+        assert field in item, f"published item missing {field}"
+    assert item["text"] == "hello 世界"
+    assert item["bbox"] == [10, 20, 110, 60]
+    assert item["score"] == 0.97
+    assert item["height"] == 40
+    assert item["prominence"] == 1.0
+    assert item["line"] == 0
+    assert "hello 世界" in payload["text"]
+    plugin.dispatch("ocr", {"action": "stop"})

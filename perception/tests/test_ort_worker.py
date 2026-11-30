@@ -161,6 +161,26 @@ def test_no_standalone_session_is_created_outside_the_worker():
         "face_runtime.py",        # `_open_session` fallback, warned about
         "kokoro_direct.py",       # `in_process=True` fallback, cpu-only
     }
+    # Allowed in-process only while they provably load no provider plugin:
+    # the CPU EP is built into the core, so such a session never writes the
+    # process-global bridge slot the collision goes through. The check below
+    # enforces that premise structurally — any non-CPU provider turns the
+    # file into an offender again.
+    cpu_only_allow = {"ocr_onnx.py"}
+
+    def _cpu_only_providers(call):
+        for kw in call.keywords:
+            if kw.arg != "providers":
+                continue
+            value = kw.value
+            if not (isinstance(value, ast.List)
+                    and len(value.elts) == 1
+                    and isinstance(value.elts[0], ast.Constant)
+                    and value.elts[0].value == "CPUExecutionProvider"):
+                return False
+            return True
+        return False
+
     offenders = {}
     for path in (PERCEPTION_ROOT / "plugins").rglob("*.py"):
         tree = ast.parse(path.read_text("utf-8"), filename=str(path))
@@ -168,8 +188,11 @@ def test_no_standalone_session_is_created_outside_the_worker():
             if (isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
                     and node.func.attr == "InferenceSession"):
-                if path.name not in allowed:
-                    offenders.setdefault(path.name, []).append(node.lineno)
+                if path.name in allowed:
+                    continue
+                if path.name in cpu_only_allow and _cpu_only_providers(node):
+                    continue
+                offenders.setdefault(path.name, []).append(node.lineno)
     assert not offenders, (
         f"these create a standalone ORT session outside the worker: {offenders}. "
         "See plugins/ort_worker.py for why that collides with sherpa-onnx.")

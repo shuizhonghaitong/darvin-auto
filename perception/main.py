@@ -367,14 +367,6 @@ class PerceptionBundle:
 _bundle: PerceptionBundle | None = None
 
 
-class _nullcontext:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
-
-
 def make_handler():
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -395,25 +387,33 @@ def make_handler():
 
         def do_GET(self):
             if self.path.split("?")[0] == "/ready":
-                # Readiness probe required by the platform: HTTP 200 once the
-                # MCP HTTP server is serving. The payload is informational
-                # (per-plugin adapter state) and never gates the 200.
+                # Readiness probe required by the platform. 200 means the MCP
+                # server is serving AND every readiness-gated plugin is ready:
+                # the onnx OCR provider preloads its baked models at init, so
+                # a not-ready adapter (error/idle/loading) means a benchmark
+                # start racing this probe could miss its one-shot camera
+                # frame. The plugin reports 503 + its load error instead of a
+                # fake 200 — a silent 200 over a dead loader is exactly how
+                # the 0/54 run (task 767375b8) hid its failure.
+                status = 200
                 info = {"status": "ready", "plugins": {}}
                 if _bundle is not None:
-                    ocr_plugin = None
-                    try:
-                        for pl in _bundle._plugins:
-                            if getattr(pl, "PREFIX", None) == "ocr":
-                                ocr_plugin = pl
-                                break
-                    except Exception:
-                        ocr_plugin = None
-                    if ocr_plugin is not None:
-                        with getattr(ocr_plugin, "_state_lock", None) or _nullcontext():
-                            info["plugins"]["ocr"] = {
-                                "adapter_state": ocr_plugin._adapter_state,
+                    for pl in _bundle._plugins:
+                        if getattr(pl, "PREFIX", None) != "ocr":
+                            continue
+                        try:
+                            code, ocr_info = pl.readiness()
+                        except Exception as error:
+                            code, ocr_info = 503, {
+                                "adapter_state": "unknown",
+                                "error": f"readiness check failed: {error}",
                             }
-                self._send(200, json.dumps(info))
+                        info["plugins"]["ocr"] = ocr_info
+                        if code != 200:
+                            status = code
+                            info["status"] = "not_ready"
+                        break
+                self._send(status, json.dumps(info))
                 return
             if self.path in ("/vad/test", "/tts/test"):
                 self._send(405, '{"error":"Use POST"}')
