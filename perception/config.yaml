@@ -37,7 +37,7 @@ plugins:
     # int8. Exactly one child recogniser is resident per container; a route
     # switch drops the old child before loading the next.
     #
-    # Measured on /workspace/eval_audio: 84.41% mean (1-CER proxy) vs 69.84%
+    # Measured on /workspace/eval_audio: 83.60% mean (1-CER proxy) vs 69.84%
     # for r1, with SenseVoice fixing zh/ja and Whisper-base lifting th. All
     # weights are baked at build time and PHANTHY_OFFLINE=1 forbids runtime
     # network access. The instance language comes from ASR_LANGUAGE

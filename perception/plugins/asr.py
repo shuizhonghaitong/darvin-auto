@@ -60,6 +60,28 @@ _WHISPER_LANGUAGE_NAMES = {
 ASR_LANGUAGE_ENV = "ASR_LANGUAGE"
 
 
+def _release_unused_heap() -> None:
+    """Return freed model pages to the OS before loading a replacement.
+
+    ``gc.collect()`` releases Python references, but glibc may keep the freed
+    native ORT arenas resident. On a route/language switch that makes the new
+    model look additive in RSS even though the old session is gone. Trimming
+    after collection keeps the one-resident-model contract meaningful on the
+    constrained Orin instances.
+    """
+    if platform.system() != "Linux":
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        trim = libc.malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        trim(0)
+    except (AttributeError, OSError):
+        log.debug("[asr] malloc_trim unavailable; relying on allocator reuse")
+
+
 def parse_asr_language(raw):
     """Map a locale/language tag onto a 2-letter whisper code, or None.
 
@@ -1110,6 +1132,7 @@ class SherpaOnnxWhisperAdapter(ASRAdapter):
                 log.info(f"[asr] evicted whisper recogniser (language={evicted or 'auto'})")
                 del old_rec, evicted
                 gc.collect()
+                _release_unused_heap()
             rec = sherpa_onnx.OfflineRecognizer.from_whisper(
                 encoder=self._encoder,
                 decoder=self._decoder,
@@ -1211,6 +1234,7 @@ class RoutedMultilingualAsrAdapter(ASRAdapter):
             if old is not None:
                 del old
                 gc.collect()
+                _release_unused_heap()
                 log.info("[asr] dual route: dropped previous model before switch")
 
             from utils.model_downloader import ensure_dual_asr_models
