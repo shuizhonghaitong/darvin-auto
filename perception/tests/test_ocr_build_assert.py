@@ -36,6 +36,27 @@ def test_bootstrap_adds_dist_and_site_packages(monkeypatch, tmp_path):
     assert str(site) in sys.path
 
 
+def test_bootstrap_makes_rclpy_importable_from_a_ros_layout(monkeypatch, tmp_path):
+    """No real rclpy is installed on the build host; the ROS tree must supply it."""
+    module = _load_assert_module()
+    dist = (tmp_path / "opt" / "ros" / "humble" / "local" / "lib"
+            / "python3.8" / "dist-packages")
+    dist.mkdir(parents=True)
+    (dist / "rclpy.py").write_text("BOOTSTRAPPED_FROM_ROS_TREE = True\n",
+                                   encoding="utf-8")
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for name in list(sys.modules):
+        if name == "rclpy" or name.startswith("rclpy."):
+            monkeypatch.delitem(sys.modules, name)
+
+    discovered = module._bootstrap_ros_python_paths(patterns=[str(dist)])
+    import rclpy
+
+    assert discovered == (str(dist),)
+    assert rclpy.BOOTSTRAPPED_FROM_ROS_TREE is True
+
+
 def test_bootstrap_with_no_matching_paths_is_a_noop(monkeypatch, tmp_path):
     module = _load_assert_module()
     monkeypatch.setattr(sys, "path", list(sys.path))
