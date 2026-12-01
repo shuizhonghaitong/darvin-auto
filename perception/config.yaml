@@ -58,9 +58,9 @@ plugins:
     device: cpu
     # FireRedASR2 has no fp32/fp16 export, so the GPU entry above is an int8
     # CUDA trial: the adapter decodes 1 s at load and demotes to CPU if the
-    # provider is slow, and a runtime guard does the same after three slow
-    # utterances. Set false (or ASR_FIRERED_DISABLE_CUDA=1) to pin CPU. This is
-    # independent of `device`, which stays cpu for the other models.
+    # provider is slow, and a runtime guard does the same on the first speech
+    # decode over 600 ms. Set false (or ASR_FIRERED_DISABLE_CUDA=1) to pin CPU.
+    # This is independent of `device`, which stays cpu for the other models.
     firered_cuda_trial: true
     num_threads: 2   # cpu only; 4 buys ~1.2-1.5x. Ignored on gpu.
     # Fan-noise front-end (numpy-only DSP applied to the VAD-segmented utterance

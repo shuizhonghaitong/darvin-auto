@@ -25,6 +25,8 @@ These tests reproduce sherpa's own arithmetic rather than just asserting
 moves.
 """
 
+import pytest
+
 from plugins.asr import SAMPLE_RATE, VAD_BUFFER_S, VAD_MAX_SPEECH_S
 
 # Silero window/shift used at plugins/asr.py's VAD config (window_size=512).
@@ -192,9 +194,14 @@ def test_stop_flushes_and_emits_the_active_vad_segment(monkeypatch):
 
 
 def test_overlong_flushed_segment_is_split_before_the_decoder(monkeypatch):
-    """Even if a VAD version hands us a 13 s segment, the worker must emit
+    """Even if a VAD version hands us a 12.5 s segment, the worker must emit
     <=12 s chunks. This is the Python-side guarantee behind the 600 ms SDK
-    target: one long AED decode must not sit on the worker for 2-15 s."""
+    target: one long AED decode must not sit on the worker for 2-15 s.
+
+    The 0.5 s of capture history becomes pre-roll on the first chunk only. Chunk
+    timestamps must stay contiguous and the last one must end where the original
+    utterance ended, otherwise wake-direction windows point at the wrong audio.
+    """
     import queue
     import sys
     import types
@@ -203,8 +210,8 @@ def test_overlong_flushed_segment_is_split_before_the_decoder(monkeypatch):
     from utils import model_downloader
 
     class _Segment:
-        samples = [0] * (SAMPLE_RATE * 13)
-        start = 0
+        samples = [0] * int(SAMPLE_RATE * 12.5)
+        start = SAMPLE_RATE // 2
 
     class _Vad:
         def __init__(self, _config, buffer_size_in_seconds=None):
@@ -230,19 +237,29 @@ def test_overlong_flushed_segment_is_split_before_the_decoder(monkeypatch):
         def is_speech_detected(self):
             return False
 
-    class _Queue:
+    class _InputQueue:
         def __init__(self):
-            self.items = []
+            self.items = [(b"\x00\x00" * SAMPLE_RATE, 100.0, True)]
 
         def get(self, timeout=None):
-            raise queue.Empty
+            if not self.items:
+                raise queue.Empty
+            return self.items.pop(0)
+
+    class _ResultQueue:
+        def __init__(self):
+            self.items = []
 
         def put(self, item):
             self.items.append(item)
 
     class _Stop:
+        def __init__(self):
+            self.calls = 0
+
         def is_set(self):
-            return True
+            self.calls += 1
+            return self.calls > 1
 
     fake = types.ModuleType("sherpa_onnx")
     fake.VadModelConfig = lambda **kwargs: kwargs
@@ -251,12 +268,19 @@ def test_overlong_flushed_segment_is_split_before_the_decoder(monkeypatch):
     monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
     monkeypatch.setattr(model_downloader, "ensure_model", lambda *a, **k: None)
 
-    result_q = _Queue()
-    asr._vad_worker(_Queue(), result_q, _Stop(), "silero", 0.35, 400)
+    result_q = _ResultQueue()
+    asr._vad_worker(_InputQueue(), result_q, _Stop(), "silero", 0.35, 400)
 
     utterances = [item for item in result_q.items if isinstance(item, tuple)
                   and len(item) == 5]
     durations = [len(item[0]) / 2 / SAMPLE_RATE for item in utterances]
     assert len(durations) == 2, durations
     assert all(duration <= VAD_MAX_SPEECH_S for duration in durations)
-    assert sum(durations) == 13
+    assert durations == pytest.approx([12, 1])
+    assert sum(durations) == pytest.approx(13)
+
+    for previous, current in zip(utterances, utterances[1:]):
+        assert current[1] == pytest.approx(previous[2])
+    assert utterances[-1][2] == pytest.approx(101.0)
+    assert utterances[0][3] > 0
+    assert all(item[3] == 0 for item in utterances[1:])

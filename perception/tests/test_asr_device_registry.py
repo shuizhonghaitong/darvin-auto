@@ -220,7 +220,7 @@ def test_firered_slow_cuda_probe_demotes_to_cpu(tmp_path, monkeypatch):
     assert adapter._provider == "cpu"
 
 
-def test_firered_three_slow_cuda_decodes_demote_to_cpu(monkeypatch):
+def _firered_runtime_adapter(monkeypatch, ticks):
     class _Result:
         text = "你好"
         tokens = []
@@ -234,16 +234,33 @@ def test_firered_three_slow_cuda_decodes_demote_to_cpu(monkeypatch):
     created = []
     adapter._create = lambda provider: created.append(provider) or object()
     adapter._decode = lambda _recognizer, _samples: _Result()
-
-    ticks = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
     monkeypatch.setattr(asr.time, "monotonic", lambda: next(ticks))
+    return adapter, created
+
+
+def test_firered_first_slow_cuda_decode_demotes_to_cpu(monkeypatch):
+    adapter, created = _firered_runtime_adapter(
+        monkeypatch, iter([0.0, 1.0, 2.0, 3.0]))
     wav = asr._silence_wav(0.1)
 
-    for _ in range(3):
+    for _ in range(2):
         assert adapter.transcribe(wav, "zh-CN") == "你好"
 
+    # The first slow decode already switched the session; the second runs on
+    # CPU and must not create another recogniser.
     assert created == ["cpu"]
     assert adapter._provider == "cpu"
+    assert adapter._slow_cuda == 0
+
+
+def test_firered_fast_cuda_decode_does_not_demote(monkeypatch):
+    adapter, created = _firered_runtime_adapter(monkeypatch, iter([0.0, 0.2]))
+    wav = asr._silence_wav(0.1)
+
+    assert adapter.transcribe(wav, "zh-CN") == "你好"
+
+    assert created == []
+    assert adapter._provider == "cuda"
     assert adapter._slow_cuda == 0
 
 

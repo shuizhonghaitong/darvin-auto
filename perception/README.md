@@ -1547,11 +1547,13 @@ not-yet-emitted utterance. R4 calls `vad.flush()` on stop and drains that segmen
 through the same `_consume_segments()` path, so the last words are no longer
 dropped when the operator stops the card.
 
-### R5 latency: FireRedASR2 CUDA trial and bounded VAD
+### R5/R6 latency: FireRedASR2 CUDA trial and bounded VAD
 
 R4's quality result was strong but its online score fell because Orin decoded
 FireRedASR2 on CPU, at 2.2-15.2 s per utterance, and published literal `<sil>`
-tokens. R5 addresses both without changing the model weights:
+tokens. R5 introduced the CUDA trial, bounded VAD and cleanup; R6 tightens the
+runtime guard so one over-budget speech decode is enough to demote. Neither
+round changes the model weights:
 
 - The JP6 image already installs the CUDA-enabled `sherpa-onnx` 1.13.6 wheel and
   a JP6 `onnxruntime-gpu` wheel from Beijing COS. FireRedASR2 has no fp32/fp16
@@ -1564,23 +1566,26 @@ tokens. R5 addresses both without changing the model weights:
   degrades to CPU at the provider boundary.
 - The adapter warms the CUDA graph once, then times a one-second decode. A load
   error or a warmed probe above **600 ms** rebuilds the recogniser on CPU before
-  serving audio. At runtime, three consecutive decodes above 600 ms do the same.
-  The thresholds are overridable with `ASR_FIRERED_CUDA_PROBE_MAX_MS` and
-  `ASR_FIRERED_CUDA_MAX_MS`. The Orin <0.6 s result is the target this guard
-  enforces; it was not measured on this x86-only dev host, so do not read the
-  guard as a benchmark claim.
+  serving audio. At runtime, the first speech decode above 600 ms does the same
+  and resets the strike counter; waiting for a second or third slow utterance
+  would reproduce the r4 tail. The thresholds are overridable with
+  `ASR_FIRERED_CUDA_PROBE_MAX_MS` and `ASR_FIRERED_CUDA_MAX_MS`. The Orin
+  <0.6 s result is the target this guard enforces; it was not measured on this
+  x86-only dev host, so do not read the guard as a benchmark claim.
 - VAD now caps a single segment at **12 s** (`VAD_MAX_SPEECH_S`, buffer 17 s),
   and `split_pcm16_for_latency()` hard-splits any segment a library version hands
   back beyond that limit on PCM16 sample boundaries. This keeps a long broadcast
-  from becoming one unbounded AED decode.
+  from becoming one unbounded AED decode. Split chunks report contiguous
+  timestamps, and only the first chunk carries the utterance pre-roll.
 - Every adapter return path, plus both publish paths, passes through
   `clean_asr_text()`. It removes `<sil>`, `<blank>`, `<unk>`, `<sos>`, `<eos>`,
   `</s>`, `<|...|>` and other short control tokens, converts sentencepiece `▁`
   to spaces, and collapses whitespace while preserving punctuation and ITN.
 
-Evidence for this round is in `/workspace/eval_asr_r5_report.json`. The CPU bake,
-offline-load, token-cleanup, 12 s split and CUDA-failure/fallback tests are
-recorded there separately from the R4 CER/latency panel.
+Evidence for this round is in `/workspace/eval_asr_r6_report.json`. The CPU bake,
+offline-load, token-cleanup, 12 s split, first-slow-decode demotion and
+CUDA-failure/fallback tests are recorded there separately from the R4
+CER/latency panel.
 
 ### Removed models
 

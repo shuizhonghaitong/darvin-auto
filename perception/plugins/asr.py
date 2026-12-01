@@ -727,8 +727,9 @@ TOOLS = [
                                   "x-show-when": {"asr_model": ["firered-asr2-zh-en", "parakeet-en", "sensevoice-small"]}},
                 # FireRedASR2 is int8-only, so its GPU entry is a trial rather
                 # than a measured win. Default on: the JP6 image has the CUDA
-                # wheel and the adapter falls back to CPU at load or after three
-                # slow decodes. Set false to pin CPU without touching weights.
+                # wheel and the adapter falls back to CPU at load or on the first
+                # over-budget speech decode. Set false to pin CPU without
+                # touching weights.
                 "firered_cuda_trial": {"type": "boolean",
                                        "description": "Try FireRedASR2 int8 on the CUDA provider, with automatic CPU fallback",
                                        "default": True, "scope": "shared",
@@ -1013,17 +1014,24 @@ class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
     (`<sil>`, `</s>`, `<|...|>`) do not: r4 published `<sil>` verbatim. See
     `clean_asr_text`.
 
-    R5 adds a GPU *trial* for JP6. Only an int8 export exists, and ONNX Runtime's
+    R5/R6 add a GPU *trial* for JP6. Only an int8 export exists, and ONNX Runtime's
     CUDA provider partitions quantised graphs, so CUDA is not assumed to win: a
     warmed one-second probe at load plus a 600 ms runtime latency guard demote
-    the session to CPU if the GPU path is slow. Both paths decode the same pinned
-    weights, so a fallback is a latency decision, never a model change.
+    the session to CPU if the GPU path is slow. R6 demotes on the first real
+    speech decode over budget: three strikes reproduced too much tail latency.
+    Both paths decode the same pinned weights, so a fallback is a latency
+    decision, never a model change.
     """
 
     CUDA_PROBE_SECONDS = float(os.environ.get("ASR_FIRERED_CUDA_PROBE_S", "1.0"))
     CUDA_PROBE_MAX_MS = float(os.environ.get("ASR_FIRERED_CUDA_PROBE_MAX_MS", "600"))
     CUDA_MAX_MS = float(os.environ.get("ASR_FIRERED_CUDA_MAX_MS", "600"))
-    CUDA_DEMOTE_AFTER = 3
+    # One strike. A real utterance over budget is already the tail latency the
+    # online r4 run was penalised for; waiting for a second or third slow decode
+    # only reproduces it. The warmed load-time probe handles the common
+    # quantised-graph case before traffic, and this guard handles speech-shaped
+    # input that the silence probe could not predict.
+    CUDA_DEMOTE_AFTER = 1
 
     def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
         from utils.onnx_provider import provider_for_device
@@ -1122,8 +1130,8 @@ class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
             if self._provider == "cuda":
                 # Safety net, not a benchmark: the load probe covers the common
                 # "CUDA partitioned every int8 node" case, but speech-shaped
-                # input can still be slower than the silence probe. Repeated
-                # misses of the 600 ms target pay the one-time cost of rebuilding
+                # input can still be slower than the silence probe. The first
+                # miss of the 600 ms target pays the one-time cost of rebuilding
                 # on CPU rather than reproducing r4's 2.2-15.2 s tail.
                 limit = self.CUDA_MAX_MS / 1000.0
                 if elapsed > limit:
@@ -1131,8 +1139,7 @@ class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
                     if self._slow_cuda >= self.CUDA_DEMOTE_AFTER:
                         try:
                             self._switch_to_cpu(
-                                f"{self.CUDA_DEMOTE_AFTER} consecutive CUDA "
-                                f"decodes exceeded {limit:.1f} s "
+                                f"CUDA decode exceeded {limit:.1f} s "
                                 f"(last {elapsed:.2f} s)")
                         except Exception as error:  # noqa: BLE001
                             log.error("[asr] FireRedASR2 cpu fallback failed: %s",
@@ -1362,7 +1369,7 @@ ASR_MODELS = {
             # fp32/fp16 FireRedASR2 export exists. This is a *trial*, not a
             # measured win: the adapter probes a one-second decode at load and
             # demotes to CPU if CUDA is slow, and a runtime latency guard does
-            # the same after three slow real utterances. Keeping one dir means a
+            # the same on the first over-budget speech decode. Keeping one dir means a
             # fallback never changes weights or needs a second 1.2 GB download.
             "gpu": {"download": "asr_firered2", "dtype": "int8",
                     "dir": "/models/sherpa-onnx/firered-asr2-zh-en-int8",

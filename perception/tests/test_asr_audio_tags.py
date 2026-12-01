@@ -160,6 +160,7 @@ def _wav(n_samples: int = 1600) -> bytes:
 @pytest.mark.parametrize("raw, expected", [
     ("<sil>你好<blank>世界<unk>", "你好 世界"),
     ("<sos> hello <eos> world </s>", "hello world"),
+    (" <pad>\t你好\n<unk> <sos> 世界 <eos> <sil> ", "你好 世界"),
     ("<|zh|>你好<|woitn|>", "你好"),
     ("▁你▁好！", "你 好！"),
     ("你好\r\n世界\t！  再见", "你好 世界 ！ 再见"),
@@ -188,6 +189,11 @@ def test_split_pcm16_for_latency_caps_chunks_at_twelve_seconds():
     assert all(len(chunk) <= max_bytes for chunk in chunks)
     assert all(len(chunk) % 2 == 0 for chunk in chunks)
     assert b"".join(chunks) == pcm[:-1]  # dangling half-sample is not PCM16
+
+
+def test_split_pcm16_for_latency_keeps_an_exact_twelve_second_clip_whole():
+    pcm = b"\x00\x00" * (asr_module.SAMPLE_RATE * asr_module.VAD_MAX_SPEECH_S)
+    assert asr_module.split_pcm16_for_latency(pcm) == [pcm]
 
 
 def test_split_pcm16_for_latency_leaves_short_audio_alone():
