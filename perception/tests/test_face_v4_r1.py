@@ -394,7 +394,7 @@ def test_default_face_model_has_flip_tta_in_the_shipped_registry():
     spec = face_runtime.FACE_MODELS[face_runtime.DEFAULT_FACE_MODEL]
     assert face_runtime.DEFAULT_FACE_MODEL == "scrfd25g_w600k_r50"
     assert spec["flip_tta"] is True
-    assert spec["match_threshold"] == face_runtime.DEFAULT_MATCH_THRESHOLD == 0.32
+    assert spec["match_threshold"] == face_runtime.DEFAULT_MATCH_THRESHOLD == 0.26
 
 
 def test_shipped_weights_are_not_masked_by_the_models_bind_mount():

@@ -857,9 +857,9 @@ CUDA provider falls back to CPU per quantised node). So the two are separate pin
 archives that unpack into `/models/kokoro-multi/gpu` and `.../cpu` — flipping the
 field downloads the other one and leaves the first in place.
 
-The release is repacked from sherpa-onnx's `kokoro-multi-lang-v1_0` by
-`tools/repack_kokoro_v1_0.py` and mirrored to COS, pinned by size + SHA256 like
-every other model here. Two things upstream ships are dropped:
+The release is repacked from sherpa-onnx's `kokoro-multi-lang-v1_0` snapshot on
+`hf-mirror.com` by `tools/repack_kokoro_v1_0.py` and mirrored to COS, pinned by
+size + SHA256 like every other model here. Two things upstream ships are dropped:
 
 - `lexicon-us-en.txt` / `lexicon-gb-en.txt` (11.6 MB) — **unreachable.** For
   non-Chinese runs sherpa-onnx short-circuits to espeak whenever `lang` is
@@ -2315,7 +2315,9 @@ enrols new people from a photo, the live stream, or a batch package.
 
 Three detector+recogniser pairs, selected by `model` on the card (registry:
 `plugins/face_runtime.FACE_MODELS`). **`scrfd25g_w600k_r50` is the default**, at
-`match_threshold` 0.32 with horizontal-flip TTA.
+`match_threshold` 0.26 with horizontal-flip TTA. An ambiguity guard rejects a
+winner below 0.30 unless it leads the runner-up by 0.04; the guard is disabled
+when the roster contains only one person.
 
 `buffalo_sc` — InsightFace's smallest pack that still ships landmarks (alignment
 needs them):
@@ -2393,11 +2395,14 @@ rejects 0.9524 at 0.2359; both have 1.000 Top-1 and known accept. R50 therefore
 wins the tail on this proxy set as well as restoring 8.1 percentage points of
 known recall at its own operating point.
 
-At 0.32 the R50 pair's genuine-score minimum was 0.359 (p1 0.391), while the
-stranger tail left one of 63 strangers above the line and impostor FPR was
-3.8e-5. At 0.36 known recall began to fall, so 0.32 is the selected operating
-point. Matching remains max-over-samples: centroid matching lost stranger
-rejection in the same sweep.
+That clean proxy selected 0.32: the R50 pair's genuine-score minimum was 0.359
+(p1 0.391), while the stranger tail left one of 63 strangers above the line and
+impostor FPR was 3.8e-5. The online r3 run exposed what that left on the table:
+27 known faces became unknown against only 3 stranger accepts (9:1). The r5
+hard-case sweep therefore moves the shipped threshold to 0.26 and adds a 0.04
+runner-up guard below 0.30. Matching remains max-over-samples: centroid matching
+lost stranger rejection in the same sweep. The r5 calibration report is a host
+proxy, not an Orin or leaderboard result.
 
 The latency measurements are x86-64 CPUExecutionProvider with four intra-op
 threads, not Orin results. R50 + flip TTA was 214.5 ms p50 / 273.4 ms p95
@@ -2907,8 +2912,10 @@ smear that never matches anything again. Relax `min_face_px` / `blur_min` if you
 want identities at greater distance.
 
 `match_threshold` defaults to the configured model's value — **0.35** for
-`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`, and **0.32** for
-`scrfd25g_w600k_r50`; see § Models for how those were measured and why they differ. Measured separations on `buffalo_sc`, same
+`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`, and **0.26** for
+`scrfd25g_w600k_r50`; see § Models for how those were measured and why they differ. The R50
+default also enforces a top1-top2 margin of 0.04 below 0.30 when at least two
+people are enrolled. Measured separations on `buffalo_sc`, same
 photo transformed: same face at half resolution **0.983**, same face +35
 brightness **0.979**, a different person **-0.108**. Real same-person /
 different-photo scores sit well below the first two, so **tune this against your own

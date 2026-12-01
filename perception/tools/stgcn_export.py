@@ -7,9 +7,9 @@ Run this on any machine with torch; it does not need a GPU, TensorRT, or the
 target image. The ONNX it writes is then turned into a TensorRT engine inside
 the target perception image by tools/export_vision_engines.py --model action.
 
-**The module definitions below are PYSKL's own, extracted verbatim** from
+**The module definitions below are PYSKL's own, extracted verbatim** from the
+`kennymckormick/pyskl` project (Apache-2.0):
 
-    https://github.com/kennymckormick/pyskl  (Apache-2.0)
       pyskl/utils/graph.py            Graph
       pyskl/models/gcns/utils/tcn.py  unit_tcn, mstcn
       pyskl/models/gcns/utils/gcn.py  unit_gcn

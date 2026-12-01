@@ -62,6 +62,17 @@ def _nudge(vector: np.ndarray, amount: float, seed: int = 99) -> np.ndarray:
     return (mixed / np.linalg.norm(mixed)).astype(np.float32)
 
 
+def _with_cosine(similarity: float, seed: int = 0) -> np.ndarray:
+    """A unit vector whose dot product with ``_vector(seed)`` is exact."""
+    anchor = _vector(seed)
+    rng = np.random.default_rng(seed + 1000)
+    orthogonal = rng.standard_normal(anchor.shape).astype(np.float32)
+    orthogonal -= orthogonal @ anchor * anchor
+    orthogonal /= np.linalg.norm(orthogonal)
+    vector = similarity * anchor + np.sqrt(1.0 - similarity ** 2) * orthogonal
+    return (vector / np.linalg.norm(vector)).astype(np.float32)
+
+
 # ── basics ────────────────────────────────────────────────────────────────────
 
 def test_add_and_match_roundtrip(tmp_path):
@@ -103,6 +114,57 @@ def test_best_of_samples_not_the_centroid(tmp_path):
         matched, score = db.match(probe, 0.35)
         assert matched == "p-1"
         assert score == pytest.approx(1.0, abs=1e-5)
+
+
+def test_margin_guard_rejects_an_ambiguous_near_threshold_match(tmp_path):
+    db = FaceDB(db_dir=str(tmp_path))
+    query = _vector(70)
+    db.add("Alice", [_with_cosine(0.28, seed=70)])
+    db.add("Bob", [_with_cosine(0.25, seed=70)])
+
+    matched, best = db.match(
+        query, 0.26, margin=0.04, margin_floor=0.30
+    )
+    assert matched is None
+    assert best == pytest.approx(0.28, abs=1e-5)
+
+
+def test_margin_guard_accepts_a_clear_near_threshold_winner(tmp_path):
+    db = FaceDB(db_dir=str(tmp_path))
+    query = _vector(71)
+    db.add("Alice", [_with_cosine(0.28, seed=71)])
+    db.add("Bob", [_with_cosine(0.24, seed=71)])
+
+    matched, best = db.match(
+        query, 0.26, margin=0.04, margin_floor=0.30
+    )
+    assert matched == "p-1"
+    assert best == pytest.approx(0.28, abs=1e-5)
+
+
+def test_margin_guard_does_not_apply_at_or_above_its_floor(tmp_path):
+    db = FaceDB(db_dir=str(tmp_path))
+    query = _vector(72)
+    db.add("Alice", [_with_cosine(0.31, seed=72)])
+    db.add("Bob", [_with_cosine(0.30, seed=72)])
+
+    matched, best = db.match(
+        query, 0.26, margin=0.04, margin_floor=0.30
+    )
+    assert matched == "p-1"
+    assert best == pytest.approx(0.31, abs=1e-5)
+
+
+def test_margin_guard_never_rejects_a_single_person_roster(tmp_path):
+    db = FaceDB(db_dir=str(tmp_path))
+    query = _vector(73)
+    db.add("Alice", [_with_cosine(0.28, seed=73)])
+
+    matched, best = db.match(
+        query, 0.26, margin=0.04, margin_floor=0.30
+    )
+    assert matched == "p-1"
+    assert best == pytest.approx(0.28, abs=1e-5)
 
 
 def test_rejects_wrong_dimension_and_zero_norm(tmp_path):

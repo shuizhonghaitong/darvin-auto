@@ -582,13 +582,24 @@ class IdentityDB:
         return best
 
     def match(
-        self, embedding: np.ndarray, threshold: float
+        self,
+        embedding: np.ndarray,
+        threshold: float,
+        *,
+        margin: float = 0.0,
+        margin_floor: float = 0.30,
     ) -> tuple[str | None, float]:
         """Best matching person id above `threshold`, plus the score.
 
         Returns `(None, best_score)` when nothing clears the threshold, so the
         caller can log how close it came — the number an operator needs when
         tuning `match_threshold`. `best_score` is `-1.0` on an empty database.
+
+        An optional runner-up margin can reject an ambiguous near-threshold
+        match without raising the main threshold for everyone. It only applies
+        when at least two people are enrolled and the winner is below
+        `margin_floor`; with one enrolled person there is no runner-up to
+        compare against, so matching must never be rejected by this guard.
         """
         vector = _normalize(embedding, self._dim)
         with self._lock:
@@ -599,6 +610,16 @@ class IdentityDB:
             best = scores[person_id]
             if best < float(threshold):
                 return None, best
+            if (
+                float(margin) > 0.0
+                and len(scores) >= 2
+                and best < float(margin_floor)
+            ):
+                runner_up = max(
+                    score for other, score in scores.items() if other != person_id
+                )
+                if best - runner_up < float(margin):
+                    return None, best
             return person_id, best
 
     # ── writes ────────────────────────────────────────────────────────────

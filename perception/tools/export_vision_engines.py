@@ -32,7 +32,7 @@ image ships:
 Three reasons, each of which cost a failed build:
 
 * **onnx is not in the image** and ultralytics' AutoUpdate cannot install it
-  here — the Orins reach github.com but not pypi.org, so the automatic
+  here — the Orins cannot reach the public package index, so the automatic
   `pip install` fails and the export dies on `No module named 'onnx'`. Naming
   a reachable mirror is the fix; `mirrors.tencent.com` works from the office.
 * **Pin numpy or onnx will raise it**, and the base's cv2 and torch are built

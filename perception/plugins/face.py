@@ -113,6 +113,11 @@ _SEEN_FLUSH_INTERVAL_SECONDS = 300.0
 # per configured model via `default_match_threshold`.
 DEFAULT_SUBJECT_DOMINANCE = 1.6
 DEFAULT_MAX_FACES = 8
+# The main threshold may be relaxed to recover near-threshold genuine matches,
+# but a winner below 0.30 must also beat the runner-up by this much. The guard
+# is disabled for a one-person roster by IdentityDB.match().
+DEFAULT_MATCH_MARGIN = 0.04
+DEFAULT_MATCH_MARGIN_FLOOR = 0.30
 DEFAULT_DETECT_FPS = 1.0
 DEFAULT_ENROLL_WINDOW_S = 3.0
 DEFAULT_ENROLL_WINDOW_MAX_FRAMES = 60
@@ -285,6 +290,8 @@ TOOLS = [
                 "device":            {"type": "string", "enum": ["auto", "cpu", "gpu"], "default": "auto", "description": "推理设备。auto=有 GPU 用 GPU，没有则用 CPU"},
                 "detect_fps":        {"type": "number", "minimum": 0, "default": DEFAULT_DETECT_FPS, "description": "检测频率，每秒 x 次，支持小数（如 0.5 = 每 2 秒一次）；0=每帧都检测", "scope": "instance"},
                 "match_threshold":   {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": DEFAULT_MATCH_THRESHOLD, "description": "余弦相似度阈值，越高越严格（越不容易认错人，但越容易认不出）。留空时按所选模型取推荐值（" + "；".join(f"{name} = {spec['match_threshold']}" for name, spec in sorted(FACE_MODELS.items())) + "）——阈值属于 embedding 空间，换模型后不能照搬旧值"},
+                "match_margin":      {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": DEFAULT_MATCH_MARGIN, "description": "歧义护栏：库内至少 2 人且最高相似度低于 margin_floor 时，第一名需领先第二名至少此值，否则按陌生人处理；0 关闭。库内仅 1 人时绝不触发"},
+                "match_margin_floor": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": DEFAULT_MATCH_MARGIN_FLOOR, "description": "启用 top1-top2 margin 护栏的最高相似度；top1 达到此值后直接按 match_threshold 判定"},
                 "min_face_px":       {"type": "integer", "minimum": 16, "default": DEFAULT_MIN_FACE_PX, "description": "最小人脸边长(px)，小于此值不做识别"},
                 "blur_min":          {"type": "number", "minimum": 0.0, "default": DEFAULT_BLUR_MIN, "description": "清晰度下限(拉普拉斯方差)，低于此值视为模糊人脸"},
                 "max_faces":         {"type": "integer", "minimum": 1, "default": DEFAULT_MAX_FACES, "description": "单帧最多处理的人脸数"},
@@ -416,12 +423,16 @@ def _gates(cfg: dict) -> dict:
         "dominance": float(cfg.get("subject_dominance", DEFAULT_SUBJECT_DOMINANCE)),
         # Defaults to the configured model's own threshold rather than one number
         # for the plugin: buffalo_sc wants 0.35, scrfd25g_edgeface_s 0.55, and
-        # scrfd25g_w600k_r50 0.32 (see FACE_MODELS). An explicit value in config
+        # scrfd25g_w600k_r50 0.26 (see FACE_MODELS). An explicit value in config
         # still wins, so a robot tuned by hand keeps its number across a model
         # switch.
         "match_threshold": float(cfg.get(
             "match_threshold",
             default_match_threshold(str(cfg.get("model", DEFAULT_FACE_MODEL))),
+        )),
+        "match_margin": float(cfg.get("match_margin", DEFAULT_MATCH_MARGIN)),
+        "match_margin_floor": float(cfg.get(
+            "match_margin_floor", DEFAULT_MATCH_MARGIN_FLOOR
         )),
         "max_faces": int(cfg.get("max_faces", DEFAULT_MAX_FACES)),
     }
@@ -1045,7 +1056,10 @@ class _FaceNode(Node):
 
                 embedding = face.embedding
                 person_id, score = database.match(
-                    embedding, gates["match_threshold"]
+                    embedding,
+                    gates["match_threshold"],
+                    margin=gates["match_margin"],
+                    margin_floor=gates["match_margin_floor"],
                 )
                 if person_id is None:
                     record = database.enroll_unknown(embedding)
@@ -1945,7 +1959,12 @@ class FaceRecognitionPlugin:
             }
 
         # No id given: does this face already exist under some identity?
-        matched, score = database.match(embeddings[0], gates["match_threshold"])
+        matched, score = database.match(
+            embeddings[0],
+            gates["match_threshold"],
+            margin=gates["match_margin"],
+            margin_floor=gates["match_margin_floor"],
+        )
         if matched is not None:
             record = database.add_samples(matched, embeddings, artifacts)
             promoted = False
@@ -2282,7 +2301,10 @@ class FaceRecognitionPlugin:
                 continue
             embedding = face.embedding
             person_id, score = engine.db.match(
-                embedding, gates["match_threshold"]
+                embedding,
+                gates["match_threshold"],
+                margin=gates["match_margin"],
+                margin_floor=gates["match_margin_floor"],
             )
             if person_id is None:
                 # `best_score` is what an operator needs to decide whether

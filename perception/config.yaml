@@ -582,7 +582,7 @@ plugins:
     # `database.persons` in the card's info to see which roster is loaded.
     #
     # Leave `match_threshold` unset when changing this — the default follows the
-    # model (0.35 / 0.55 / 0.32). A threshold copied across models is wrong in
+    # model (0.35 / 0.55 / 0.26). A threshold copied across models is wrong in
     # whichever direction the embedding space moved.
     #
     # **Changing this on a robot that already has a roster is a one-way door for
@@ -623,14 +623,18 @@ plugins:
     # confuses people, lower it if it fails to recognise them, and record what you
     # saw. Editable from the card.
     #
-    # 0.32 is the **scrfd25g_w600k_r50** scale, matching the `model` above. A
+    # 0.26 is the **scrfd25g_w600k_r50** scale, matching the `model` above. A
     # threshold belongs to the embedding space, not to the plugin: buffalo_sc
     # wants 0.35 and scrfd25g_edgeface_s wants 0.55. On the proxy set the
-    # w600k_r50 genuine scores bottomed at 0.359 (p1 0.391), while 0.32 rejected
-    # 98.4% of strangers at 3.8e-5 impostor FPR; 0.36 began losing known
-    # queries. Delete this key to take whichever value the configured `model`
-    # recommends.
-    match_threshold: 0.32
+    # w600k_r50 genuine scores bottomed at 0.359 (p1 0.391) on the clean proxy,
+    # but the online r3 distribution rejected 27 known faces against only 3
+    # stranger accepts (9:1). The r5 hard-case sweep selects 0.26. If the winner
+    # is below 0.30 and the roster has at least two people, it must also lead the
+    # runner-up by 0.04; a one-person roster never triggers that guard. Delete
+    # `match_threshold` to take whichever value the configured `model` recommends.
+    match_threshold: 0.26
+    match_margin: 0.04
+    match_margin_floor: 0.30
     # Quality gate. A face below either bound is reported with person_id: null
     # rather than matched or auto-enrolled: matching a blurred 30 px face is a
     # coin flip, and enrolling one wastes an unknown-N slot forever.

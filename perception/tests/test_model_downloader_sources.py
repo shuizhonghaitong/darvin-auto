@@ -28,6 +28,19 @@ sys.path.insert(0, str(ROOT))
 from utils import model_downloader as md  # noqa: E402
 
 
+def test_model_fetch_paths_do_not_use_github_hosts():
+    """Orin machine 6 cannot reach GitHub during image builds."""
+    paths = [
+        ROOT / "Dockerfile.jetson",
+        ROOT / "tools" / "prefetch_face_models.py",
+        ROOT / "tools" / "repack_kokoro_v1_0.py",
+        ROOT / "utils" / "model_downloader.py",
+        *sorted((ROOT / "tools").glob("*.py")),
+    ]
+    for path in paths:
+        assert "github.com" not in path.read_text(encoding="utf-8").lower(), path
+
+
 FILES = {
     "config.json": {"size": 100, "sha256": "a" * 64},
     "model.safetensors": {"size": 900_000_000, "sha256": "b" * 64},

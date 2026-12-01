@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Repack the sherpa-onnx Kokoro v1.0 release into the two archives we deploy.
+"""Repack the sherpa-onnx Kokoro v1.0 repositories into the two archives we deploy.
 
-Upstream `kokoro-multi-lang-v1_0.tar.bz2` (fp32) and
-`kokoro-int8-multi-lang-v1_0.tar.bz2` are ~350 MB / ~132 MB and each carries three
-things this deployment can never read:
+The fp32 and int8 model repositories are mirrored on `hf-mirror.com` and pinned
+to a revision. Each carries things this deployment can never read:
 
   - `lexicon-us-en.txt`, `lexicon-gb-en.txt` — unreachable. In
     `KokoroMultiLangLexicon::ConvertNonChineseToTokenIDs`, a non-empty `voice`
@@ -40,6 +39,7 @@ catch a bad transfer, which is the whole reason the pins exist.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -47,14 +47,27 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from urllib.parse import quote
 import urllib.request
 
-UPSTREAM = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models"
+HF_MIRROR = "https://hf-mirror.com"
 
-# device -> (upstream archive, upstream weight filename, weight name we ship)
+# The revisions keep a future upstream update from silently changing the bytes
+# behind the repack. The two repositories also expose the exact same files the
+# old release tarballs contained, so no archive extraction step is needed.
 VARIANTS = {
-    "fp32": ("kokoro-multi-lang-v1_0.tar.bz2", "model.onnx", "model.onnx"),
-    "int8": ("kokoro-int8-multi-lang-v1_0.tar.bz2", "model.int8.onnx", "model.int8.onnx"),
+    "fp32": {
+        "repo": "csukuangfj/kokoro-multi-lang-v1_0",
+        "revision": "f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b",
+        "weight_src": "model.onnx",
+        "weight_dst": "model.onnx",
+    },
+    "int8": {
+        "repo": "csukuangfj/kokoro-int8-multi-lang-v1_0",
+        "revision": "57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2",
+        "weight_src": "model.int8.onnx",
+        "weight_dst": "model.int8.onnx",
+    },
 }
 
 # Everything besides the weights that goes into every archive. espeak-ng-data is a
@@ -63,6 +76,12 @@ SHARED_FILES = ("voices.bin", "tokens.txt", "lexicon-zh.txt",
                 "date-zh.fst", "number-zh.fst", "phone-zh.fst", "LICENSE")
 SHARED_DIRS = ("espeak-ng-data",)
 ESPEAK_REQUIRED = ("phontab", "phonindex", "phondata", "intonations")
+
+# `_stage` deliberately drops these. Not downloading them keeps the scratch
+# tree smaller without changing the archive contents.
+DROPPED_FILES = {"README.md", ".gitattributes",
+                 "lexicon-us-en.txt", "lexicon-gb-en.txt"}
+DROPPED_PREFIXES = ("dict/",)
 
 # Refuse anything else. The adapter downsamples 24000 -> 16000 with a filter
 # designed for exactly that 2:3 ratio; another rate would need its own filter, and
@@ -102,23 +121,58 @@ def _download(url: str, dest: str) -> None:
         print(f"[repack] have {os.path.basename(dest)}")
         return
     print(f"[repack] downloading {url}")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".part"
-    urllib.request.urlretrieve(url, tmp)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "phanthymotus-kokoro-repack/1.0"}
+    )
+    with urllib.request.urlopen(request, timeout=120) as source, \
+            open(tmp, "wb") as target:
+        shutil.copyfileobj(source, target, length=1 << 20)
     os.replace(tmp, dest)
 
 
-def _extract(archive: str, dest: str) -> str:
+def _repo_files(repo: str, revision: str) -> list[str]:
+    """Return the files present at the pinned mirror revision."""
+    api = f"{HF_MIRROR}/api/models/{repo}/revision/{revision}"
+    with urllib.request.urlopen(api, timeout=60) as response:
+        metadata = json.load(response)
+    actual = metadata.get("sha")
+    if actual != revision:
+        raise SystemExit(
+            f"[repack] ERROR: {repo} resolved to {actual!r}, expected {revision!r}"
+        )
+    files = [entry["rfilename"] for entry in metadata.get("siblings", [])]
+    if not files:
+        raise SystemExit(f"[repack] ERROR: {repo} returned no files")
+    return files
+
+
+def _download_repo(repo: str, revision: str, dest: str) -> None:
+    """Materialise the files used by `_stage` from the pinned mirror snapshot."""
     if os.path.isdir(dest):
         shutil.rmtree(dest)
     os.makedirs(dest)
-    with tarfile.open(archive) as tar:
-        # Upstream tarballs are a single top-level directory; strip it so callers
-        # get a flat tree regardless of what that directory is called.
-        tar.extractall(dest)
-    entries = [e for e in os.listdir(dest) if not e.startswith(".")]
-    if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
-        return os.path.join(dest, entries[0])
-    return dest
+
+    wanted = [
+        name for name in _repo_files(repo, revision)
+        if name not in DROPPED_FILES
+        and not name.startswith(DROPPED_PREFIXES)
+    ]
+
+    def fetch(name: str) -> None:
+        encoded = quote(name, safe="/")
+        _download(
+            f"{HF_MIRROR}/{repo}/resolve/{revision}/{encoded}",
+            os.path.join(dest, name),
+        )
+
+    # `espeak-ng-data` is hundreds of small files. Fetching them concurrently
+    # keeps this offline repack tool from spending most of its time on RTTs.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(fetch, name) for name in wanted]
+        for future in as_completed(futures):
+            future.result()
 
 
 def _read_onnx_meta(model_path: str) -> dict:
@@ -253,13 +307,17 @@ def main() -> int:
     results = []
 
     for variant in (args.variant or sorted(VARIANTS)):
-        archive, weight_src, weight_dst = VARIANTS[variant]
+        spec = VARIANTS[variant]
+        repo = spec["repo"]
+        revision = spec["revision"]
+        weight_src = spec["weight_src"]
+        weight_dst = spec["weight_dst"]
         device = device_for[variant]
         print(f"\n[repack] ===== {variant} ({device})")
 
-        local = os.path.join(work, archive)
-        _download(f"{UPSTREAM}/{archive}", local)
-        src = _extract(local, os.path.join(work, f"src-{variant}"))
+        src = os.path.join(work, f"src-{variant}")
+        print(f"[repack] source {HF_MIRROR}/{repo}@{revision}")
+        _download_repo(repo, revision, src)
 
         meta = _read_onnx_meta(os.path.join(src, weight_src))
         manifest = _build_manifest(meta, device, weight_dst)

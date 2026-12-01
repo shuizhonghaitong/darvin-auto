@@ -181,7 +181,7 @@ FACE_MODELS = {
     #
     #   pair                              Top-1  known accept  stranger reject
     #   scrfd25g_edgeface_s @ 0.55        1.000  0.9189        0.9841
-    #   scrfd25g_w600k_r50 @ 0.32 (this)  1.000  1.0000        0.9841
+    #   scrfd25g_w600k_r50 @ 0.32         1.000  1.0000        0.9841
     #
     # At equal empirical FAR=1e-3 the stranger rejection is 0.9524 for R50 versus
     # 0.9365 for EdgeFace-S, with 1.000 Top-1 and known accept for both. Comparing
@@ -195,11 +195,12 @@ FACE_MODELS = {
     # over the 150 ms target on this host; the report records the shortfall rather
     # than claiming an Orin number that was not measured.
     #
-    # Threshold 0.32 is calibrated on this model space, not copied from EdgeFace.
-    # Genuine scores bottomed at 0.359 (p1 0.391); the stranger tail at 0.32 gave
-    # 98.4% rejection with only 3.8e-5 impostor FPR, while 0.36 began losing known
-    # queries. Keep matching at max-over-samples: centroid matching lost stranger
-    # rejection in the proxy sweep.
+    # Threshold 0.26 is calibrated on this model space, not copied from EdgeFace.
+    # The r3 online distribution had 27 known-as-unknown versus 3
+    # unknown-as-person (9:1), so 0.32 was leaving most recoverable recall on the
+    # table. The r5 hard-case proxy sweep selects 0.26, with a runner-up guard for
+    # ambiguous matches below 0.30. Keep matching at max-over-samples: centroid
+    # matching lost stranger rejection in the proxy sweep.
     "scrfd25g_w600k_r50": {
         "dir": f"{FACE_BAKED_MODELS_ROOT}/scrfd25g_w600k_r50",
         "det": "scrfd_2.5g_bnkps.onnx",
@@ -221,7 +222,7 @@ FACE_MODELS = {
         "fallback_blur_min": 60.0,
         "bundle": "scrfd25g_w600k_r50",
         "description": "SCRFD-2.5G 检测 + InsightFace ArcFace-R50 (w600k_r50) 识别（512 维，水平翻转 TTA，精度优先）",
-        "match_threshold": 0.32,
+        "match_threshold": 0.26,
         "flip_tta": True,
     },
 }

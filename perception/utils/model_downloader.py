@@ -951,9 +951,9 @@ FACE_SCRFD25G_FILES = {
 # a single file instead of the 289 MB ZIP so the build never needs the pack's five
 # unused networks.
 #
-# Orin machine 6 has no route to github.com, where insightface publishes the
+# Orin machine 6 has no route to the upstream Git host, where insightface publishes the
 # buffalo_l release. Both defaults below are domestic, direct-download mirrors,
-# in fallback order; the build-time prefetch must not emit a github.com request.
+# in fallback order; the build-time prefetch must not emit a request to that host.
 # Every mirror is pinned by the same size/SHA256 before its bytes are accepted.
 FACE_SCRFD25G_W600K_R50_BASE = _env_sources(
     "FACE_SCRFD25G_W600K_R50_MODEL_BASE_URL",
@@ -1377,7 +1377,7 @@ def ensure_thai_tts_model(model_dir: str, progress_cb=None,
 # make the question not arise, and flipping `device` back finds its files still
 # there.
 #
-# Repacked from the sherpa-onnx release asset kokoro-multi-lang-v1_0.tar.bz2 by
+# Repacked from the pinned hf-mirror.com kokoro-multi-lang-v1_0 snapshot by
 # tools/repack_kokoro_v1_0.py, which drops three things upstream ships that this
 # deployment can never read:
 #   - lexicon-us-en.txt / lexicon-gb-en.txt — unreachable. sherpa-onnx takes the
