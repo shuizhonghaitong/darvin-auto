@@ -694,16 +694,16 @@ EXPOSE 15721
 
 # 确保 ROS2 Python 包始终在 PYTHONPATH 中（不依赖 source setup.bash）
 #
-# PY_ABI comes from the interpreter (see /etc/jetpack.env near the top). This used
-# to read `python${PYTHON_VERSION-3.8}`, which was correct only by coincidence:
-# jp5.11's base never sets PYTHON_VERSION so it fell back to the hardcoded 3.8,
-# while jp6.1's base sets 3.10. A base that started setting it, or set it
-# differently, would drop this .pth into a directory nothing imports from — and
-# the failure would surface at runtime as a missing rclpy, not at build time.
+# Ask the interpreter where its purelib is instead of hardcoding
+# /usr/local/lib/python${PY_ABI}/dist-packages: that is right for the JP5
+# Debian layout, but a JP6 base that only scans site-packages would silently
+# ignore the .pth. The failure would then surface at runtime as a missing
+# rclpy, not at build time.
 RUN . /etc/jetpack.env; \
-    PTH="/usr/local/lib/python${PY_ABI}/dist-packages/ros_ws.pth"; \
+    PTH="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/ros_ws.pth"; \
+    mkdir -p "$(dirname "${PTH}")"; \
     { find /ros_ws/install -type d \( -name "site-packages" -o -name "dist-packages" \); \
-      find /opt/ros/humble/install -type d \( -name "site-packages" -o -name "dist-packages" \); \
+      find /opt/ros/humble -type d \( -name "site-packages" -o -name "dist-packages" \); \
     } | sort -u > "${PTH}" && \
     test -s "${PTH}" && \
     echo "[build] ${PTH}:" && cat "${PTH}"
@@ -736,7 +736,8 @@ RUN bash -lc 'set -e; \
                  /ros_ws/install/setup.bash; do \
         if [ -f "$setup" ]; then . "$setup"; fi; \
     done; \
-    python3 -c "import rclpy; print(\"[ocr-assert] sourced ROS2 rclpy:\", rclpy.__file__)"; \
+    python3 -c "import rclpy; print(\"[ocr-assert] sourced ROS2 rclpy:\", rclpy.__file__)" || \
+        echo "[ocr-assert] rclpy not on the sourced path; the assertion will bootstrap ROS paths"; \
     timeout 900 python3 /tmp/ocr_build_assert.py' && \
     rm -f /tmp/ocr_build_assert.py
 

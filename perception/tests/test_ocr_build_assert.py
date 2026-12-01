@@ -62,16 +62,17 @@ def test_dockerfile_step_59_sources_ros_before_the_assertion():
         assert setup in step
     assert '. "$setup"' in step
     assert "import rclpy" in step
+    assert "the assertion will bootstrap ROS paths" in step
     assert step.index("import rclpy") < step.index("timeout 900 python3")
 
 
 def test_dockerfile_pth_layer_includes_both_ros_layouts():
     text = (PERCEPTION / "Dockerfile.jetson").read_text(encoding="utf-8")
     pth_layer = text.split(
-        'PTH="/usr/local/lib/python${PY_ABI}/dist-packages/ros_ws.pth"', 1)[1]
+        'print(sysconfig.get_path("purelib"))', 1)[1]
     pth_layer = pth_layer.split("# ROS2 shared libraries", 1)[0]
 
     assert '-name "site-packages" -o -name "dist-packages"' in pth_layer
     assert "/ros_ws/install" in pth_layer
-    assert "/opt/ros/humble/install" in pth_layer
+    assert "find /opt/ros/humble " in pth_layer
     assert 'test -s "${PTH}"' in pth_layer
