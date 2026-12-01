@@ -149,6 +149,15 @@ def test_gpu_with_int8_weights_falls_back_to_cpu(monkeypatch, tmp_path):
     assert onnx_provider.provider_for_device("gpu", (INT8,)) == "cpu"
 
 
+def test_gpu_with_int8_weights_can_be_opted_in_for_a_probed_trial(monkeypatch,
+                                                                  tmp_path):
+    """FireRedASR2 has no fp32 export. Only callers that probe and keep a CPU
+    fallback may opt into testing that specific int8 graph on CUDA."""
+    _install_fake_sherpa(monkeypatch, tmp_path, with_cuda=True)
+    assert onnx_provider.provider_for_device(
+        "gpu", (INT8,), allow_quantised_gpu=True) == "cuda"
+
+
 def test_gpu_on_cpu_only_wheel_falls_back(monkeypatch, tmp_path):
     """jp6.1 and x86 install the PyPI CPU wheel; ASR must still come up."""
     _install_fake_sherpa(monkeypatch, tmp_path, with_cuda=False)

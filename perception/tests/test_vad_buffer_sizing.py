@@ -189,3 +189,74 @@ def test_stop_flushes_and_emits_the_active_vad_segment(monkeypatch):
                   and len(item) == 5]
     assert len(utterances) == 1, result_q.items
     assert len(utterances[0][0]) == 18000
+
+
+def test_overlong_flushed_segment_is_split_before_the_decoder(monkeypatch):
+    """Even if a VAD version hands us a 13 s segment, the worker must emit
+    <=12 s chunks. This is the Python-side guarantee behind the 600 ms SDK
+    target: one long AED decode must not sit on the worker for 2-15 s."""
+    import queue
+    import sys
+    import types
+
+    from plugins import asr
+    from utils import model_downloader
+
+    class _Segment:
+        samples = [0] * (SAMPLE_RATE * 13)
+        start = 0
+
+    class _Vad:
+        def __init__(self, _config, buffer_size_in_seconds=None):
+            self._pending = [_Segment()]
+            self._flushed = False
+
+        def empty(self):
+            return not (self._flushed and self._pending)
+
+        def flush(self):
+            self._flushed = True
+
+        @property
+        def front(self):
+            return self._pending[0]
+
+        def pop(self):
+            self._pending.pop(0)
+
+        def accept_waveform(self, _samples):
+            pass
+
+        def is_speech_detected(self):
+            return False
+
+    class _Queue:
+        def __init__(self):
+            self.items = []
+
+        def get(self, timeout=None):
+            raise queue.Empty
+
+        def put(self, item):
+            self.items.append(item)
+
+    class _Stop:
+        def is_set(self):
+            return True
+
+    fake = types.ModuleType("sherpa_onnx")
+    fake.VadModelConfig = lambda **kwargs: kwargs
+    fake.SileroVadModelConfig = lambda **kwargs: kwargs
+    fake.VoiceActivityDetector = _Vad
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
+    monkeypatch.setattr(model_downloader, "ensure_model", lambda *a, **k: None)
+
+    result_q = _Queue()
+    asr._vad_worker(_Queue(), result_q, _Stop(), "silero", 0.35, 400)
+
+    utterances = [item for item in result_q.items if isinstance(item, tuple)
+                  and len(item) == 5]
+    durations = [len(item[0]) / 2 / SAMPLE_RATE for item in utterances]
+    assert len(durations) == 2, durations
+    assert all(duration <= VAD_MAX_SPEECH_S for duration in durations)
+    assert sum(durations) == 13

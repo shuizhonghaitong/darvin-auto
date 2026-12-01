@@ -83,13 +83,46 @@ MODEL_LOAD_GRACE_S = 3.0
 # back, a 33.4 s segment instead of a 30 s one, and — because the force-cut
 # also switches the model to threshold 0.90 / min_silence 0.1 s until the
 # buffer drains — a spurious 1.1 s fragment cut immediately after it.
-VAD_MAX_SPEECH_S = 30
-VAD_BUFFER_S     = 35
+# R5: cap a single VAD utterance at 12 s. R4's 50-65 s online cases could reach
+# one 30 s segment, which is exactly the shape that made FireRedASR2 AED take
+# 15.2 s on Orin CPU and trip the official latency penalty. 12 s is long enough
+# for a normal robot command or a two-clause sentence, and short enough that a
+# worst-case decode cannot monopolise the ASR worker. The buffer keeps the same
+# >=1 s force-cut headroom as before (see the comment above).
+VAD_MAX_SPEECH_S = 12
+VAD_BUFFER_S     = 17
 # Retain a maximum VAD segment plus 30 s of queueing margin, at Bumi's 20 Hz
 # maximum direction rate. Snapshot at dequeue so transcription cannot evict it.
 DIRECTION_HISTORY_S = VAD_MAX_SPEECH_S + 30
 DIRECTION_HISTORY_MAX_EVENTS = DIRECTION_HISTORY_S * 20 + 1
 DIRECTION_ANGLE_CONVENTION = "robot_front_0_left_positive_ccw"
+
+
+def split_pcm16_for_latency(pcm: bytes,
+                            max_s: float = VAD_MAX_SPEECH_S,
+                            sample_rate: int = SAMPLE_RATE) -> list[bytes]:
+    """Split 16-bit mono PCM into chunks no longer than `max_s` seconds.
+
+    The VAD's ``max_speech_duration`` is the primary bound, but it is a policy
+    knob in a C++ library: a version bump or a buffer-overflow path can still
+    hand us a longer segment. This is the defence in depth that guarantees the
+    Python worker never sends an unbounded utterance to the decoder. Split on
+    sample boundaries so every chunk stays valid PCM16.
+    """
+    if not pcm:
+        return []
+    bytes_per_sample = 2
+    # A truncated trailing sample is not valid PCM16. Drop it rather than
+    # returning a chunk that every decoder will reject.
+    pcm = pcm[:len(pcm) - (len(pcm) % bytes_per_sample)]
+    if not pcm:
+        return []
+    max_bytes = max(bytes_per_sample,
+                    int(sample_rate * max_s) * bytes_per_sample)
+    max_bytes -= max_bytes % bytes_per_sample
+    if len(pcm) <= max_bytes:
+        return [pcm]
+    return [pcm[i:i + max_bytes] for i in range(0, len(pcm), max_bytes)]
 
 _LOW_LAT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -686,12 +719,20 @@ TOOLS = [
                 # degrades a carried-over device to cpu instead of rejecting it,
                 # and only rejects a device the request actually changed.
                 "device":        {"type": "string", "enum": ["cpu", "gpu"],
-                                  "description": "Inference device. gpu loads non-quantised weights "
-                                                 "(~2.5x faster per utterance) but costs ~2 GB RAM "
-                                                 "vs ~0.5 GB on cpu, ~1.4 GB of which a CUDA context "
-                                                 "never gives back — check headroom before enabling",
+                                  "description": "Inference device. gpu uses fp32/fp16 weights where "
+                                                 "measured (parakeet/sensevoice) and a probed CUDA trial "
+                                                 "for FireRedASR2's int8 bundle; gpu costs ~2 GB RAM, "
+                                                 "~1.4 GB of which a CUDA context never gives back",
                                   "default": "cpu", "scope": "shared",
-                                  "x-show-when": {"asr_model": ["parakeet-en", "sensevoice-small"]}},
+                                  "x-show-when": {"asr_model": ["firered-asr2-zh-en", "parakeet-en", "sensevoice-small"]}},
+                # FireRedASR2 is int8-only, so its GPU entry is a trial rather
+                # than a measured win. Default on: the JP6 image has the CUDA
+                # wheel and the adapter falls back to CPU at load or after three
+                # slow decodes. Set false to pin CPU without touching weights.
+                "firered_cuda_trial": {"type": "boolean",
+                                       "description": "Try FireRedASR2 int8 on the CUDA provider, with automatic CPU fallback",
+                                       "default": True, "scope": "shared",
+                                       "x-show-when": {"asr_model": "firered-asr2-zh-en"}},
                 # `kws` (a second sherpa KeywordSpotter on the raw audio) was
                 # removed; REMOVED_TRIGGER_MODES migrates cards still set to it.
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
@@ -791,6 +832,31 @@ _UNINFORMATIVE_AUDIO_TAGS = frozenset({
 })
 
 _TAG_RE = re.compile(r"<\|(.*?)\|>")
+
+# Model control tokens that sherpa can leave in `result.text`. FireRedASR2's AED
+# decoder in particular emits literal `<sil>` padding tokens, which r4 published
+# to the LLM as if they were words. Match any short angle-bracket token instead
+# of an allowlist: a future export can invent `<no_speech>` or `</s>` and the
+# failure mode (raw markup in a spoken transcript) is always wrong. The length
+# cap keeps a legitimate "3<4" comparison from being eaten.
+_SPECIAL_TOKEN_RE = re.compile(r"<[^<>\n]{0,48}>")
+_WORD_BOUNDARY = "\u2581"  # sentencepiece's leading-space marker
+
+
+def clean_asr_text(text: str | None) -> str:
+    """Remove model control tokens and normalise whitespace in ASR output.
+
+    Applied at every adapter boundary *and* once more in the worker, because a
+    new adapter or a sherpa version bump must not be able to leak `<sil>` into
+    the published transcript. Chinese punctuation and ITN are preserved: this
+    only removes markup and collapses runs of spaces.
+    """
+    if not text:
+        return ""
+    cleaned = _SPECIAL_TOKEN_RE.sub(" ", str(text))
+    cleaned = cleaned.replace(_WORD_BOUNDARY, " ").replace("\x00", "")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()
 
 
 def _strip_tag(raw: str) -> str:
@@ -926,7 +992,7 @@ class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
         alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
                      'timestamps': list(getattr(result, 'timestamps', ()) or ()),
                      'duration_s': n / SAMPLE_RATE}
-        return result.text.strip(), tags, alignment
+        return clean_asr_text(result.text), tags, alignment
 
 
 class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
@@ -943,29 +1009,94 @@ class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
     an unmeasured deployment risk.
 
     The deployed Orin wheel already exposes `from_fire_red_asr`; no runtime
-    upgrade is required. Keep the output text unstripped except for surrounding
-    whitespace: the AED decoder emits punctuation and ITN, and downstream TTS
-    benefits from both.
+    upgrade is required. Punctuation and ITN survive, but model control tokens
+    (`<sil>`, `</s>`, `<|...|>`) do not: r4 published `<sil>` verbatim. See
+    `clean_asr_text`.
+
+    R5 adds a GPU *trial* for JP6. Only an int8 export exists, and ONNX Runtime's
+    CUDA provider partitions quantised graphs, so CUDA is not assumed to win: a
+    warmed one-second probe at load plus a 600 ms runtime latency guard demote
+    the session to CPU if the GPU path is slow. Both paths decode the same pinned
+    weights, so a fallback is a latency decision, never a model change.
     """
+
+    CUDA_PROBE_SECONDS = float(os.environ.get("ASR_FIRERED_CUDA_PROBE_S", "1.0"))
+    CUDA_PROBE_MAX_MS = float(os.environ.get("ASR_FIRERED_CUDA_PROBE_MAX_MS", "600"))
+    CUDA_MAX_MS = float(os.environ.get("ASR_FIRERED_CUDA_MAX_MS", "600"))
+    CUDA_DEMOTE_AFTER = 3
 
     def __init__(self, model_dir: str, device: str = "cpu", num_threads: int = 2):
         from utils.onnx_provider import provider_for_device
 
         import sherpa_onnx
-        encoder_path = os.path.join(model_dir, "encoder.int8.onnx")
-        decoder_path = os.path.join(model_dir, "decoder.int8.onnx")
-        tokens_path = os.path.join(model_dir, "tokens.txt")
-        provider = provider_for_device(device, (encoder_path, decoder_path))
+        self._sherpa = sherpa_onnx
+        self._encoder_path = os.path.join(model_dir, "encoder.int8.onnx")
+        self._decoder_path = os.path.join(model_dir, "decoder.int8.onnx")
+        self._tokens_path = os.path.join(model_dir, "tokens.txt")
+        self._num_threads = num_threads
+        self._lock = threading.RLock()
+        self._slow_cuda = 0
+        self._provider = provider_for_device(
+            device, (self._encoder_path, self._decoder_path),
+            allow_quantised_gpu=True)
 
-        self._recognizer = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
-            encoder=encoder_path,
-            decoder=decoder_path,
-            tokens=tokens_path,
-            num_threads=num_threads,
+        try:
+            self._recognizer = self._create(self._provider)
+            if self._provider == "cuda":
+                ok, elapsed_ms = self._probe_cuda()
+                if not ok:
+                    self._switch_to_cpu(
+                        f"one-second CUDA probe took {elapsed_ms:.0f} ms "
+                        f"(limit {self.CUDA_PROBE_MAX_MS:.0f} ms)")
+        except Exception as error:  # noqa: BLE001 - the fallback IS the handler
+            if self._provider != "cuda":
+                raise
+            log.warning("[asr] FireRedASR2 CUDA session failed to load: %s — "
+                        "retrying on cpu", error)
+            self._recognizer = self._create("cpu")
+            self._provider = "cpu"
+
+        log.info(f"[asr] sherpa-onnx FireRedASR2 adapter loaded: "
+                 f"encoder={self._encoder_path}, requested_device={device}, "
+                 f"provider={self._provider}")
+
+    def _create(self, provider: str):
+        return self._sherpa.OfflineRecognizer.from_fire_red_asr(
+            encoder=self._encoder_path,
+            decoder=self._decoder_path,
+            tokens=self._tokens_path,
+            num_threads=self._num_threads,
             provider=provider,
         )
-        log.info(f"[asr] sherpa-onnx FireRedASR2 adapter loaded: "
-                 f"encoder={encoder_path}, device={device}, provider={provider}")
+
+    def _decode(self, recognizer, float_samples):
+        stream = recognizer.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, float_samples)
+        recognizer.decode_streams([stream])
+        return stream.result
+
+    def _probe_cuda(self) -> tuple[bool, float]:
+        samples = [0.0] * max(1, int(SAMPLE_RATE * self.CUDA_PROBE_SECONDS))
+        try:
+            # The first decode pays lazy kernel loading, cuDNN autotuning and
+            # memory-pool growth. Time the second, steady-state decode; a cold
+            # start is not evidence that the provider is too slow for speech.
+            self._decode(self._recognizer, samples)
+            started = time.monotonic()
+            self._decode(self._recognizer, samples)
+        except Exception as error:  # noqa: BLE001
+            log.warning("[asr] FireRedASR2 CUDA probe failed: %s", error)
+            return False, float("inf")
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return elapsed_ms <= self.CUDA_PROBE_MAX_MS, elapsed_ms
+
+    def _switch_to_cpu(self, reason: str) -> None:
+        if self._provider != "cuda":
+            return
+        log.warning("[asr] FireRedASR2 CUDA -> cpu fallback: %s", reason)
+        self._recognizer = self._create("cpu")
+        self._provider = "cpu"
+        self._slow_cuda = 0
 
     def transcribe(self, wav_bytes: bytes, language: str) -> str:
         return self.transcribe_aligned(wav_bytes, language)[0]
@@ -980,14 +1111,38 @@ class SherpaOnnxFireRedAsrAdapter(ASRAdapter):
         float_samples = [s / 32768.0 for s in samples]
         float_samples += [0.0] * int(SAMPLE_RATE * 0.5)
 
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, float_samples)
-        self._recognizer.decode_streams([stream])
-        result = stream.result
+        # Serialise only this adapter's decodes so a runtime demotion cannot swap
+        # the recogniser out from under another worker thread mid-decode. The
+        # plugin already shares one adapter across nodes; FireRed's decode is
+        # long enough that this matters.
+        with self._lock:
+            started = time.monotonic()
+            result = self._decode(self._recognizer, float_samples)
+            elapsed = time.monotonic() - started
+            if self._provider == "cuda":
+                # Safety net, not a benchmark: the load probe covers the common
+                # "CUDA partitioned every int8 node" case, but speech-shaped
+                # input can still be slower than the silence probe. Repeated
+                # misses of the 600 ms target pay the one-time cost of rebuilding
+                # on CPU rather than reproducing r4's 2.2-15.2 s tail.
+                limit = self.CUDA_MAX_MS / 1000.0
+                if elapsed > limit:
+                    self._slow_cuda += 1
+                    if self._slow_cuda >= self.CUDA_DEMOTE_AFTER:
+                        try:
+                            self._switch_to_cpu(
+                                f"{self.CUDA_DEMOTE_AFTER} consecutive CUDA "
+                                f"decodes exceeded {limit:.1f} s "
+                                f"(last {elapsed:.2f} s)")
+                        except Exception as error:  # noqa: BLE001
+                            log.error("[asr] FireRedASR2 cpu fallback failed: %s",
+                                      error)
+                else:
+                    self._slow_cuda = 0
         alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
                      'timestamps': list(getattr(result, 'timestamps', ()) or ()),
                      'duration_s': n / SAMPLE_RATE}
-        return result.text.strip(), {}, alignment
+        return clean_asr_text(result.text), {}, alignment
 
 
 class SherpaOnnxParaformerAdapter(ASRAdapter):
@@ -1049,7 +1204,7 @@ class SherpaOnnxParaformerAdapter(ASRAdapter):
         alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
                      'timestamps': list(getattr(result, 'timestamps', ()) or ()),
                      'duration_s': n / SAMPLE_RATE}
-        return result.text.strip(), {}, alignment
+        return clean_asr_text(result.text), {}, alignment
 
 
 class SherpaOnnxNemoCtcAdapter(ASRAdapter):
@@ -1113,7 +1268,7 @@ class SherpaOnnxNemoCtcAdapter(ASRAdapter):
         alignment = {'tokens': list(getattr(result, 'tokens', ()) or ()),
                      'timestamps': list(getattr(result, 'timestamps', ()) or ()),
                      'duration_s': n / SAMPLE_RATE}
-        return result.text.strip(), {}, alignment
+        return clean_asr_text(result.text), {}, alignment
 
 
 class SherpaOnnxXASRAdapter(ASRAdapter):
@@ -1125,12 +1280,12 @@ class SherpaOnnxXASRAdapter(ASRAdapter):
         self._delegate = XASRAdapter(model_dir, device, num_threads)
 
     def transcribe(self, wav_bytes: bytes, language: str) -> str:
-        return self._delegate.transcribe(wav_bytes, language)
+        return clean_asr_text(self._delegate.transcribe(wav_bytes, language))
 
     def transcribe_aligned(self, wav_bytes: bytes, language: str,
                            include_emotion: bool = False) -> tuple[str, dict, dict]:
         text, alignment = self._delegate.transcribe_aligned(wav_bytes, language)
-        return text, {}, alignment
+        return clean_asr_text(text), {}, alignment
 
 
 # ASR model registry.
@@ -1201,6 +1356,15 @@ ASR_MODELS = {
             # + SHA256 and downloaded through
             # ensure_pinned_asr_model rather than the legacy archive path.
             "cpu": {"download": "asr_firered2", "dtype": "int8",
+                    "dir": "/models/sherpa-onnx/firered-asr2-zh-en-int8",
+                    "pinned": True},
+            # Same pinned int8 bundle, tried under the CUDA provider because no
+            # fp32/fp16 FireRedASR2 export exists. This is a *trial*, not a
+            # measured win: the adapter probes a one-second decode at load and
+            # demotes to CPU if CUDA is slow, and a runtime latency guard does
+            # the same after three slow real utterances. Keeping one dir means a
+            # fallback never changes weights or needs a second 1.2 GB download.
+            "gpu": {"download": "asr_firered2", "dtype": "int8",
                     "dir": "/models/sherpa-onnx/firered-asr2-zh-en-int8",
                     "pinned": True},
         },
@@ -1402,6 +1566,21 @@ def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
         model_info = ASR_MODELS[model_name]
 
     device = normalize_device(cfg.get('device'), cfg.get('hw_provider'))
+    # FireRedASR2 has no non-quantised export, so `device: cpu` would otherwise
+    # make the GPU path unreachable on every upgraded card whose DB still holds
+    # the old value. The trial is opt-out (config key or env) and the adapter
+    # demotes itself if the one-second CUDA probe is slow; the weights are the
+    # same pinned int8 bundle either way.
+    trial_disabled = os.environ.get(
+        "ASR_FIRERED_DISABLE_CUDA", "").strip().lower() in ("1", "true", "yes", "on")
+    if (model_name == "firered-asr2-zh-en" and device == "cpu"
+            and not trial_disabled and cfg.get('firered_cuda_trial', True)
+            and "gpu" in model_info["devices"]):
+        from utils.onnx_provider import cuda_available
+        if cuda_available():
+            log.info("[asr] FireRedASR2 int8: trying the CUDA provider "
+                     "(automatic cpu fallback if the probe is slow)")
+            device = "gpu"
     if device not in model_info["devices"]:
         # Degrade rather than refuse to boot: a baked config.yaml asking for a
         # device this model has no verified weights for should still come up on
@@ -1657,11 +1836,29 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
         # 必须从这里传出去：speech_buf 是 pre_pcm + seg_pcm 拼好的，
         # 父进程看不出边界在哪。不传的话，调 vad_pre_roll_ms 会改变声纹
         # 识别率，而没有人会想到去那里找。
-        result_q.put((speech_buf,
-                      utterance_end_ts if start_ts is None else start_ts,
-                      utterance_end_ts if end_ts is None else end_ts,
-                      utterance_pre_roll_bytes,
-                      utterance_capture_trusted))
+        # Hard latency bound. `max_speech_duration` should already have cut this
+        # at VAD_MAX_SPEECH_S, but a buffer/version regression must not be able
+        # to hand the decoder a 30-65 s utterance again (r4's 15.2 s decode).
+        chunks = split_pcm16_for_latency(speech_buf)
+        if len(chunks) > 1:
+            _log.warning(
+                f"[vad-worker] utterance of {len(speech_buf) / 32000:.1f}s "
+                f"exceeded {VAD_MAX_SPEECH_S}s; split into {len(chunks)} chunks")
+        cursor = utterance_end_ts if start_ts is None else start_ts
+        final_end = utterance_end_ts if end_ts is None else end_ts
+        for index, chunk in enumerate(chunks):
+            chunk_duration = len(chunk) / 2 / SAMPLE_RATE
+            chunk_end = (final_end if index == len(chunks) - 1
+                         else cursor + chunk_duration)
+            result_q.put((chunk,
+                          cursor,
+                          chunk_end,
+                          # Pre-roll belongs to the first chunk only; later
+                          # chunks start mid-speech, so stripping it would eat
+                          # the first syllable of the continuation.
+                          utterance_pre_roll_bytes if index == 0 else 0,
+                          utterance_capture_trusted))
+            cursor = chunk_end
         speech_buf = b''
         start_ts = None
         end_ts = None
@@ -2177,6 +2374,7 @@ class _ASRNode(Node):
         if not self._publish_background_enabled:
             return
         try:
+            text = clean_asr_text(text)
             payload = {
                 "text": text,
                 "background": True,
@@ -2291,6 +2489,9 @@ class _ASRNode(Node):
                 else:
                     text = self._adapter.transcribe(wav, self._language)
                     _audio_tags = {}
+                # Last line of defence: even if a new adapter forgets to scrub
+                # it, a model control token must never reach the transcript.
+                text = clean_asr_text(text)
                 _spans.append({"span": "asr_transcribe", "component": "perception",
                                "start_ts": _t0, "end_ts": time.time(),
                                "meta": {"audio_ms": int(len(utterance) / 32)}})

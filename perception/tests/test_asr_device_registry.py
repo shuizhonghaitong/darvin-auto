@@ -68,11 +68,17 @@ def test_gpu_entries_are_never_int8():
     """ONNX Runtime's CUDA provider has no int8 kernels: it partitions the graph,
     falls back to CPU node by node, and adds a copy at every boundary. Measured
     1.25x-3.3x slower than the CPU, and it also perturbs the output (3 of 4
-    SenseVoice transcripts changed versus the same model on CPU)."""
+    SenseVoice transcripts changed versus the same model on CPU).
+
+    FireRedASR2 is the single documented exception: no non-quantised export
+    exists, its r4 transcripts were the quality winner, and the adapter probes
+    CUDA at load and falls back to CPU if it is slow. Anything else is a bug.
+    """
+    int8_gpu = []
     for model, device, spec in _device_specs():
-        if device == "gpu":
-            assert spec["dtype"] != "int8", \
-                f"{model}/gpu points at int8 weights, which is slower than cpu"
+        if device == "gpu" and spec["dtype"] == "int8":
+            int8_gpu.append(model)
+    assert int8_gpu == ["firered-asr2-zh-en"], int8_gpu
 
 
 def test_cpu_entries_are_never_fp16():
@@ -92,23 +98,26 @@ def test_download_keys_resolve():
     """
     for model, device, spec in _device_specs():
         key = spec["download"]
-        if device == "gpu":
-            assert key in model_downloader.SHERPA_GPU_BUNDLES, \
-                f"{model}/gpu download key {key!r} is not a SHERPA_GPU_BUNDLES entry"
-        elif spec.get("pinned"):
+        if spec.get("pinned"):
             assert key in model_downloader.SHERPA_ASR_BUNDLES, \
                 f"{model}/{device} pinned key {key!r} is not a SHERPA_ASR_BUNDLES entry"
+        elif device == "gpu":
+            assert key in model_downloader.SHERPA_GPU_BUNDLES, \
+                f"{model}/gpu download key {key!r} is not a SHERPA_GPU_BUNDLES entry"
         else:
             assert key in model_downloader.MODELS, \
                 f"{model}/cpu download key {key!r} is not a MODELS entry"
 
 
-def test_firered_is_the_default_and_cpu_only():
+def test_firered_is_the_default_with_a_gpu_trial():
     info = asr.ASR_MODELS["firered-asr2-zh-en"]
     assert asr.DEFAULT_ASR_MODEL == "firered-asr2-zh-en"
-    assert list(info["devices"]) == ["cpu"]
+    assert list(info["devices"]) == ["cpu", "gpu"]
     assert info["devices"]["cpu"]["pinned"] is True
     assert info["devices"]["cpu"]["dtype"] == "int8"
+    # The trial uses the same pinned int8 bundle; there is no fp32 export.
+    assert info["devices"]["gpu"]["dir"] == info["devices"]["cpu"]["dir"]
+    assert info["devices"]["gpu"]["download"] == "asr_firered2"
 
 
 def test_paraformer_rollback_is_pinned_and_cpu_only():
@@ -118,9 +127,20 @@ def test_paraformer_rollback_is_pinned_and_cpu_only():
 
 
 def test_model_dirs_are_unique():
-    """Two entries sharing a directory would download over each other's weights."""
-    dirs = [spec["dir"] for _, _, spec in _device_specs()]
-    assert len(dirs) == len(set(dirs)), "duplicate model_dir in ASR_MODELS"
+    """Two *different* bundles sharing a directory would overwrite each other.
+
+    FireRedASR2 intentionally points cpu and gpu at the same pinned int8 files:
+    only one export exists, so the GPU entry is a provider trial, not a second
+    weight set. That is the only allowed duplicate.
+    """
+    seen = {}
+    for model, device, spec in _device_specs():
+        key = (spec["dir"], spec["download"], spec["dtype"], bool(spec.get("pinned")))
+        previous = seen.get(spec["dir"])
+        if previous is not None:
+            assert previous == key and model == "firered-asr2-zh-en", \
+                f"duplicate model_dir for different bundles: {seen[spec['dir']]} vs {key}"
+        seen[spec["dir"]] = key
 
 
 def test_default_model_exists_and_is_the_schema_default():
@@ -153,6 +173,80 @@ def test_firered_adapter_calls_sherpa_from_fire_red_asr(tmp_path, monkeypatch):
     assert calls["provider"] == "cpu"
 
 
+def test_firered_cuda_load_failure_retries_on_cpu(tmp_path, monkeypatch):
+    """A missing/incompatible CUDA provider must not stop perception booting."""
+    providers = []
+
+    class _Recognizer:
+        @staticmethod
+        def from_fire_red_asr(**kwargs):
+            providers.append(kwargs["provider"])
+            if kwargs["provider"] == "cuda":
+                raise RuntimeError("CUDA provider failed to load")
+            return object()
+
+    fake = types.ModuleType("sherpa_onnx")
+    fake.OfflineRecognizer = _Recognizer
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
+    monkeypatch.setattr("utils.onnx_provider.cuda_available", lambda: True)
+
+    adapter = asr.SherpaOnnxFireRedAsrAdapter(str(tmp_path), "gpu", 2)
+
+    assert providers == ["cuda", "cpu"]
+    assert adapter._provider == "cpu"
+
+
+def test_firered_slow_cuda_probe_demotes_to_cpu(tmp_path, monkeypatch):
+    """The probe is the load-time guard against int8 graph partitioning: if a
+    warmed one-second decode misses 600 ms, switch before the first utterance."""
+    providers = []
+
+    class _Recognizer:
+        @staticmethod
+        def from_fire_red_asr(**kwargs):
+            providers.append(kwargs["provider"])
+            return object()
+
+    fake = types.ModuleType("sherpa_onnx")
+    fake.OfflineRecognizer = _Recognizer
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake)
+    monkeypatch.setattr("utils.onnx_provider.cuda_available", lambda: True)
+    monkeypatch.setattr(asr.SherpaOnnxFireRedAsrAdapter, "_probe_cuda",
+                        lambda _self: (False, 900.0))
+
+    adapter = asr.SherpaOnnxFireRedAsrAdapter(str(tmp_path), "gpu", 2)
+
+    assert providers == ["cuda", "cpu"]
+    assert adapter._provider == "cpu"
+
+
+def test_firered_three_slow_cuda_decodes_demote_to_cpu(monkeypatch):
+    class _Result:
+        text = "你好"
+        tokens = []
+        timestamps = []
+
+    adapter = object.__new__(asr.SherpaOnnxFireRedAsrAdapter)
+    adapter._provider = "cuda"
+    adapter._slow_cuda = 0
+    adapter._lock = __import__("threading").Lock()
+    adapter._recognizer = object()
+    created = []
+    adapter._create = lambda provider: created.append(provider) or object()
+    adapter._decode = lambda _recognizer, _samples: _Result()
+
+    ticks = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+    monkeypatch.setattr(asr.time, "monotonic", lambda: next(ticks))
+    wav = asr._silence_wav(0.1)
+
+    for _ in range(3):
+        assert adapter.transcribe(wav, "zh-CN") == "你好"
+
+    assert created == ["cpu"]
+    assert adapter._provider == "cpu"
+    assert adapter._slow_cuda == 0
+
+
 def test_schema_enum_matches_the_registry():
     schema = asr.TOOLS[0]["configSchema"]["properties"]
     assert sorted(schema["asr_model"]["enum"]) == sorted(asr.ASR_MODELS)
@@ -175,6 +269,7 @@ def test_device_schema_default_is_cpu():
 def test_asr_models_supporting():
     assert "sensevoice-small" in asr.asr_models_supporting("gpu")
     assert "parakeet-en" in asr.asr_models_supporting("gpu")
+    assert "firered-asr2-zh-en" in asr.asr_models_supporting("gpu")
     # Measured 0.80x on CUDA — deliberately absent.
     assert "x-asr-zh-en" not in asr.asr_models_supporting("gpu")
     # Only the int8 CPU bundle was measured/admitted for the R4 rollback.

@@ -44,11 +44,11 @@ plugins:
     # Mandarin rollback; its r3 online score was 49.04.
     asr_model: firered-asr2-zh-en   # firered-asr2-zh-en | paraformer-zh | x-asr-zh-en | parakeet-en | sensevoice-small
     # cpu | gpu — which weights get loaded is per (model, device) in
-    # plugins/asr.py ASR_MODELS. gpu needs the CUDA sherpa-onnx wheel (jetson
-    # jp5.11 only) and is only offered for models where it was benchmarked and
-    # the transcripts were read: sensevoice-small (fp16) and parakeet-en
-    # (fp32). x-asr-zh-en is cpu-only — its int8 weights are slower on CUDA, not
-    # faster, because ONNX Runtime's CUDA provider has no int8 kernels.
+    # plugins/asr.py ASR_MODELS. gpu needs the CUDA sherpa-onnx wheel (both
+    # Jetson lines ship one) and is offered for sensevoice-small (fp16) and
+    # parakeet-en (fp32), which were benchmarked, plus FireRedASR2's int8 bundle
+    # as a probed trial. x-asr-zh-en is cpu-only — its int8 weights are slower on
+    # CUDA, not faster, because ONNX Runtime's CUDA provider has no int8 kernels.
     #
     # gpu is ~3.4x faster per utterance (58 ms vs 195 ms p50 on 1-4 s of speech)
     # and costs ~2 GB RAM against ~0.5 GB on cpu, ~1.4 GB of it a CUDA context
@@ -56,6 +56,12 @@ plugins:
     # TTS that is enough to run the box out of memory, so cpu is the default
     # even on images that could use the GPU. Numbers in utils/onnx_provider.py.
     device: cpu
+    # FireRedASR2 has no fp32/fp16 export, so the GPU entry above is an int8
+    # CUDA trial: the adapter decodes 1 s at load and demotes to CPU if the
+    # provider is slow, and a runtime guard does the same after three slow
+    # utterances. Set false (or ASR_FIRERED_DISABLE_CUDA=1) to pin CPU. This is
+    # independent of `device`, which stays cpu for the other models.
+    firered_cuda_trial: true
     num_threads: 2   # cpu only; 4 buys ~1.2-1.5x. Ignored on gpu.
     # Fan-noise front-end (numpy-only DSP applied to the VAD-segmented utterance
     # before decode). ON for the R4 default: HPF100 was the measured FireRedASR2

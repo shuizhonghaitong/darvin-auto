@@ -257,7 +257,7 @@ def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setenv("PHANTHY_OFFLINE", "1")
     plugin = asr.ASRPlugin(
         {"asr_model": "firered-asr2-zh-en", "device": "cpu", "num_threads": 2,
-         "warmup": True,
+         "warmup": True, "firered_cuda_trial": False,
          "frontend": {"enabled": True, "hpf_cutoff": 100.0}}, executor=None,
     )
     assert isinstance(plugin._adapter, asr.SherpaOnnxFireRedAsrAdapter)
@@ -270,7 +270,7 @@ def test_asrplugin_offline_sync_load_end_to_end(tmp_path, monkeypatch):
     with pytest.raises(OfflineModelMissingError):
         asr.ASRPlugin(
             {"asr_model": "firered-asr2-zh-en", "device": "cpu", "num_threads": 2,
-             "warmup": False,
+             "warmup": False, "firered_cuda_trial": False,
              "frontend": {"enabled": True, "hpf_cutoff": 100.0}},
             executor=None,
         )

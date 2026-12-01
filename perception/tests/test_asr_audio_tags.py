@@ -157,6 +157,46 @@ def _wav(n_samples: int = 1600) -> bytes:
         struct.pack(f"<{n_samples}h", *([1000] * n_samples)))
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("<sil>你好<blank>世界<unk>", "你好 世界"),
+    ("<sos> hello <eos> world </s>", "hello world"),
+    ("<|zh|>你好<|woitn|>", "你好"),
+    ("▁你▁好！", "你 好！"),
+    ("你好\r\n世界\t！  再见", "你好 世界 ！ 再见"),
+    ("3<4 和 <no_speech>", "3<4 和"),
+])
+def test_clean_asr_text_strips_every_model_control_token(raw, expected):
+    """r4 published literal `<sil>` tokens. No adapter may do that again, and
+    the cleaner must not eat real punctuation or ITN inside a transcript."""
+    assert asr_module.clean_asr_text(raw) == expected
+
+
+def test_clean_asr_text_handles_empty_input():
+    assert asr_module.clean_asr_text(None) == ""
+    assert asr_module.clean_asr_text("   ") == ""
+    assert asr_module.clean_asr_text("<sil></s><|eos|>") == ""
+
+
+def test_split_pcm16_for_latency_caps_chunks_at_twelve_seconds():
+    speech_s = 25
+    pcm = b"\x01\x00" * (asr_module.SAMPLE_RATE * speech_s) + b"\x7f"
+    chunks = asr_module.split_pcm16_for_latency(pcm)
+    max_bytes = int(asr_module.SAMPLE_RATE * asr_module.VAD_MAX_SPEECH_S) * 2
+
+    assert [len(chunk) for chunk in chunks] == [max_bytes, max_bytes,
+                                                2 * asr_module.SAMPLE_RATE]
+    assert all(len(chunk) <= max_bytes for chunk in chunks)
+    assert all(len(chunk) % 2 == 0 for chunk in chunks)
+    assert b"".join(chunks) == pcm[:-1]  # dangling half-sample is not PCM16
+
+
+def test_split_pcm16_for_latency_leaves_short_audio_alone():
+    pcm = b"\x00\x00" * asr_module.SAMPLE_RATE
+    assert asr_module.split_pcm16_for_latency(pcm) == [pcm]
+    assert asr_module.split_pcm16_for_latency(b"") == []
+    assert asr_module.split_pcm16_for_latency(b"\x7f") == []
+
+
 def test_sensevoice_returns_text_and_tags():
     adapter = _sensevoice_adapter(_FakeResult(
         " 哈哈哈 ", lang="<|zh|>", emotion="<|HAPPY|>", event="<|Laughter|>"))
@@ -238,6 +278,25 @@ def test_tags_are_not_kept_on_the_adapter():
     leaked = [name for name in vars(adapter)
               if name not in ("_recognizer",)]
     assert leaked == [], f"适配器实例上留下了状态：{leaked}"
+
+
+def test_firered_decode_cleans_control_tokens_before_publish():
+    """The r4 online failure was this exact text shape reaching the LLM."""
+    adapter = object.__new__(asr_module.SherpaOnnxFireRedAsrAdapter)
+    adapter._recognizer = object()
+    adapter._provider = "cpu"
+    adapter._slow_cuda = 0
+    adapter._lock = threading.Lock()
+    adapter._decode = lambda _recognizer, _samples: _FakeResult(
+        "  <sos> 你好<sil>world</s><|woitn|> ", tokens=["你", "好"],
+        timestamps=[0.01, 0.02])
+
+    text, tags, alignment = adapter.transcribe_aligned(_wav(), "zh-CN")
+
+    assert text == "你好 world"
+    assert tags == {}
+    assert alignment["tokens"] == ["你", "好"]
+    assert "<" not in text and ">" not in text
 
 
 # ── 发布路径 ─────────────────────────────────────────────────────────────────

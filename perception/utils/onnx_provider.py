@@ -144,13 +144,21 @@ def normalize_device(value: str | None, legacy_hw_provider: str | None = None) -
     return raw
 
 
-def provider_for_device(device: str, model_paths: Sequence[str] = ()) -> str:
+def provider_for_device(device: str, model_paths: Sequence[str] = (),
+                        *, allow_quantised_gpu: bool = False) -> str:
     """Return the ONNX Runtime provider to use, refusing the known-bad pairs.
 
     Falls back rather than raising: a wrong device in a baked config.yaml should
     degrade to a working recogniser, not stop perception from booting. The
     dashboard path validates separately and reports the error there, where someone
     is watching.
+
+    `allow_quantised_gpu` exists for one measured exception, FireRedASR2: only an
+    int8 export is published, but the online r4 run proved the model is the
+    quality winner and the *only* way to find out whether JP6's CUDA provider
+    helps this particular graph is to try it. The caller must still probe the
+    loaded session and keep a CPU fallback; this flag only selects the provider,
+    it does not certify it.
     """
     device = normalize_device(device)
     paths = [p for p in model_paths if p]
@@ -160,7 +168,7 @@ def provider_for_device(device: str, model_paths: Sequence[str] = ()) -> str:
             log.warning("[onnx_provider] device=gpu but the installed sherpa_onnx "
                         "wheel has no CUDA provider — falling back to cpu")
             return "cpu"
-        if is_quantised(paths):
+        if is_quantised(paths) and not allow_quantised_gpu:
             # Registry bug: a gpu entry must not point at int8 weights.
             log.error("[onnx_provider] device=gpu selected int8 weights (%s) — "
                       "ONNX Runtime's CUDA provider falls back to CPU per node on "

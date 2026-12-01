@@ -765,8 +765,8 @@ def ensure_gpu_model(name: str, model_dir: str, progress_cb=None) -> dict[str, s
 # zip/tarball, so it uses the same size/SHA256-pinned verified-bundle path as the
 # GPU weights rather than legacy ensure_model(). The two HF mirrors are the
 # reachable copies of the upstream export from the Orin build host; the Beijing
-# COS path is kept as a third source for an operator-held mirror and is not a
-# github.com dependency. Runtime never needs any of them when PHANTHY_OFFLINE=1
+# COS path is kept as a third source for an operator-held mirror. GitHub is not
+# a build dependency. Runtime never needs any of them when PHANTHY_OFFLINE=1
 # and the Docker bake has populated the directory.
 FIRERED_ASR_REPO = "csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
 FIRERED_ASR_ALT_REPO = "ifreeking/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"

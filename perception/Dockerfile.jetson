@@ -195,9 +195,11 @@ RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} "jsonschema>=4"
 #
 # Installing it does NOT move anything to the GPU on its own: that is opt-in via
 # `device: gpu` in the ASR/TTS config, and only for the (model, device) pairs
-# ASR_MODELS lists. int8 weights are *slower* on CUDA — ONNX Runtime's CUDA
-# provider has no int8 kernels and falls back per node — so `device: gpu` loads
-# different, non-quantised weights. Measured on an Orin NX at matched num_threads:
+# ASR_MODELS lists, plus FireRedASR2's opt-in int8 trial. In general int8 weights
+# are *slower* on CUDA — ONNX Runtime's CUDA provider has no int8 kernels and
+# falls back per node — so measured GPU pairs load non-quantised weights.
+# FireRedASR2 has no fp32/fp16 export, so its adapter probes a warmed decode and
+# rebuilds on CPU when the provider misses 600 ms. Measured on Orin NX at matched num_threads:
 # SenseVoice fp16 5.8x faster, streaming paraformer fp32 1.8x faster, while the
 # same models' int8 weights were 0.4-0.7x, i.e. worse. The numbers, the thread
 # sweep and the reasoning are in perception/README.md § sherpa-onnx Device
