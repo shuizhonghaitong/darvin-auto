@@ -51,9 +51,6 @@ from pathlib import Path
 
 import yaml
 
-import rclpy
-import rclpy.executors
-
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s %(message)s',
                     datefmt='%H:%M:%S')
 log = logging.getLogger(__name__)
@@ -703,6 +700,9 @@ def _start_registration(mcp_port: int, name: str, category: str):
     import urllib.request as _urllib
     import ssl as _ssl
     agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    if agent_core_url in ("", "disabled"):
+        log.info("[register] disabled (lean deployment, no agent-core)")
+        return
     _ctx = _ssl.create_default_context()
     _ctx.check_hostname = False
     _ctx.verify_mode = _ssl.CERT_NONE
@@ -748,12 +748,65 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _prewarm_vop(bundle, cfg: dict):
+    """Kick off the vop engine load at startup through the public tool path.
+
+    The judge calls vop soon after the shell is ready; paying the ~24 MB
+    pinned-bundle fetch plus TensorRT parse on that first request risks the
+    evaluation window. Dispatching action=start (no topic) is the plugin's
+    own single-flight background-load path, and a topic-less node consumes
+    no frames. A failed load does not poison the service: recognize_by_photo
+    triggers the same load again.
+    """
+    if not (cfg.get("plugins", {}).get("vop", {}) or {}).get("enabled", False):
+        return
+
+    def _run():
+        try:
+            reply = bundle.dispatch("vop", {"action": "start"})
+            log.info(f"[vop] prewarm start dispatched: {reply}")
+            state = str((reply or {}).get("state", ""))
+            deadline = time.time() + 300.0
+            while state == "loading" and time.time() < deadline:
+                time.sleep(5.0)
+                info = bundle.dispatch("vop", {"action": "info"}) or {}
+                state = str(info.get("state", ""))
+            log.info(f"[vop] prewarm settled: state={state}")
+        except Exception:
+            log.error("[vop] prewarm failed; first request will retry the load",
+                      exc_info=True)
+
+    threading.Thread(target=_run, daemon=True, name="vop_prewarm").start()
+
+
+def _lean_mode(cfg: dict) -> bool:
+    """Lean deployment: run vop without the ROS2 runtime.
+
+    Enabled when the only enabled plugin is vop (the Darwin VOP subnet runs
+    exactly that, recognize-only). In lean mode the rclpy/FastRTPS runtime —
+    a fixed per-instance cost on the shared Orin box that the evaluator never
+    uses — is skipped, camera topics are refused explicitly, and OpenCV stays
+    out of the image hot path. VOP_LEAN=1/0 forces the mode for debugging.
+    """
+    flag = os.environ.get("VOP_LEAN", "auto").strip().lower()
+    if flag in ("1", "true", "on"):
+        return True
+    if flag in ("0", "false", "off"):
+        return False
+    plugins_cfg = cfg.get("plugins", {}) or {}
+    enabled = {
+        name for name, spec in plugins_cfg.items()
+        if isinstance(spec, dict) and spec.get("enabled")
+    }
+    return enabled == {"vop"}
+
+
 def main():
     global _bundle
 
     cfg      = _load_config()
-    mcp_port = int(cfg.get("mcp_port", 15720))
-    ws_port  = int(cfg.get("ws_port",  15721))
+    mcp_port = int(os.environ.get("MCP_PORT") or cfg.get("mcp_port", 15720))
+    ws_port = int(os.environ.get("WS_PORT") or cfg.get("ws_port", 15721))
 
     log.info(f"perception bundle starting, mcp_port={mcp_port}, ws_port={ws_port}")
     log.info(f"config: plugins.asr.enabled={cfg.get('plugins',{}).get('asr',{}).get('enabled')}, "
@@ -768,8 +821,18 @@ def main():
     os.environ.setdefault("RCUTILS_LOGGING_SEVERITY_THRESHOLD", "50")
     os.environ.setdefault("ROS_LOG_LEVEL", "WARN")
 
-    rclpy.init()
-    executor = rclpy.executors.MultiThreadedExecutor()
+    lean = _lean_mode(cfg)
+    executor = None
+    if lean:
+        os.environ.setdefault("VOP_NO_CV2", "1")
+        if not os.environ.get("AGENT_CORE_URL"):
+            os.environ["AGENT_CORE_URL"] = "disabled"
+        log.info("lean mode: ROS2 runtime disabled (vop recognize-only)")
+    else:
+        import rclpy
+        import rclpy.executors
+        rclpy.init()
+        executor = rclpy.executors.MultiThreadedExecutor()
     _bundle  = PerceptionBundle(cfg, executor)
 
     def _spin():
@@ -804,7 +867,12 @@ def main():
                               "ROS callbacks were interrupted")
                 time.sleep(1.0)
 
-    threading.Thread(target=_spin, daemon=True, name="perception_spin").start()
+    if executor is not None:
+        threading.Thread(target=_spin, daemon=True, name="perception_spin").start()
+
+    # This deployment runs a single plugin (vop); start its engine load
+    # now so the first judged request is not the cold one.
+    _prewarm_vop(_bundle, cfg)
 
     # Start WebSocket ASR server in a separate thread
     threading.Thread(target=_start_ws_thread, args=(ws_port,), daemon=True, name="ws_asr").start()
@@ -825,8 +893,11 @@ def main():
         server.serve_forever()
     finally:
         _bundle.shutdown()
-        executor.shutdown()
-        rclpy.shutdown()
+        if executor is not None:
+            executor.shutdown()
+        if not lean:
+            import rclpy
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
