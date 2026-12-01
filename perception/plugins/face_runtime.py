@@ -195,12 +195,14 @@ FACE_MODELS = {
     # over the 150 ms target on this host; the report records the shortfall rather
     # than claiming an Orin number that was not measured.
     #
-    # Threshold 0.26 is calibrated on this model space, not copied from EdgeFace.
+    # Threshold 0.24 is calibrated on this model space, not copied from EdgeFace.
     # The r3 online distribution had 27 known-as-unknown versus 3
     # unknown-as-person (9:1), so 0.32 was leaving most recoverable recall on the
-    # table. The r5 hard-case proxy sweep selects 0.26, with a runner-up guard for
-    # ambiguous matches below 0.30. Keep matching at max-over-samples: centroid
-    # matching lost stranger rejection in the proxy sweep.
+    # table. r5 moved it to 0.26 (+0.10 online); the r6 hard-case sweep takes the
+    # remaining tail headroom at 0.24 with a 0.10 runner-up guard below 0.30,
+    # which on that proxy drops the lowest-gap stranger accept without losing a
+    # genuine match. Keep matching at max-over-samples: centroid matching lost
+    # stranger rejection in the proxy sweep.
     "scrfd25g_w600k_r50": {
         "dir": f"{FACE_BAKED_MODELS_ROOT}/scrfd25g_w600k_r50",
         "det": "scrfd_2.5g_bnkps.onnx",
@@ -222,7 +224,7 @@ FACE_MODELS = {
         "fallback_blur_min": 60.0,
         "bundle": "scrfd25g_w600k_r50",
         "description": "SCRFD-2.5G 检测 + InsightFace ArcFace-R50 (w600k_r50) 识别（512 维，水平翻转 TTA，精度优先）",
-        "match_threshold": 0.26,
+        "match_threshold": 0.24,
         "flip_tta": True,
     },
 }

@@ -123,14 +123,14 @@ def test_an_unknown_model_names_the_ones_that_exist():
 # ── per-model match_threshold ────────────────────────────────────────────────
 #
 # A cosine threshold belongs to the embedding space, not to the plugin. The three
-# rows occupy measurably different score distributions (0.35 / 0.55 / 0.26 on the
+# rows occupy measurably different score distributions (0.35 / 0.55 / 0.24 on the
 # local reference sets), so one number cannot serve all of them.
 
 
-def test_the_shipped_defaults_are_the_w600k_r50_pair_at_0_26():
+def test_the_shipped_defaults_are_the_w600k_r50_pair_at_0_24():
     """The configured product default, pinned so a drift is visible in review."""
     assert DEFAULT_FACE_MODEL == "scrfd25g_w600k_r50"
-    assert DEFAULT_MATCH_THRESHOLD == 0.26
+    assert DEFAULT_MATCH_THRESHOLD == 0.24
     import yaml
     with open(PERCEPTION_ROOT / "config.yaml") as handle:
         face = yaml.safe_load(handle)["plugins"]["face_recognition"]
@@ -148,7 +148,7 @@ def test_the_shipped_models_disagree_about_the_threshold():
     """
     assert FACE_MODELS["buffalo_sc"]["match_threshold"] == 0.35
     assert FACE_MODELS["scrfd25g_edgeface_s"]["match_threshold"] == 0.55
-    assert FACE_MODELS["scrfd25g_w600k_r50"]["match_threshold"] == 0.26
+    assert FACE_MODELS["scrfd25g_w600k_r50"]["match_threshold"] == 0.24
     assert FACE_MODELS["scrfd25g_w600k_r50"]["flip_tta"] is True
     assert FACE_MODELS["scrfd25g_w600k_r50"]["fallback_det"] == "det_10g.onnx"
     assert FACE_MODELS["scrfd25g_w600k_r50"]["fallback_det_thresh"] == 0.35
@@ -182,16 +182,16 @@ def test_an_explicit_threshold_survives_a_model_switch():
 
 def test_ambiguous_match_guard_defaults_are_exposed_and_overridable():
     gates = face_plugin._gates({})
-    assert gates["match_margin"] == face_plugin.DEFAULT_MATCH_MARGIN == 0.04
+    assert gates["match_margin"] == face_plugin.DEFAULT_MATCH_MARGIN == 0.10
     assert gates["match_margin_floor"] == 0.30
     schema = face_plugin.TOOLS[0]["configSchema"]["properties"]
-    assert schema["match_margin"]["default"] == 0.04
+    assert schema["match_margin"]["default"] == 0.10
     assert schema["match_margin_floor"]["default"] == 0.30
 
     overridden = face_plugin._gates({
-        "match_margin": 0.05, "match_margin_floor": 0.29,
+        "match_margin": 0.11, "match_margin_floor": 0.29,
     })
-    assert overridden["match_margin"] == 0.05
+    assert overridden["match_margin"] == 0.11
     assert overridden["match_margin_floor"] == 0.29
 
 

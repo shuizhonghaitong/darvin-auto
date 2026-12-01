@@ -116,7 +116,7 @@ DEFAULT_MAX_FACES = 8
 # The main threshold may be relaxed to recover near-threshold genuine matches,
 # but a winner below 0.30 must also beat the runner-up by this much. The guard
 # is disabled for a one-person roster by IdentityDB.match().
-DEFAULT_MATCH_MARGIN = 0.04
+DEFAULT_MATCH_MARGIN = 0.10
 DEFAULT_MATCH_MARGIN_FLOOR = 0.30
 DEFAULT_DETECT_FPS = 1.0
 DEFAULT_ENROLL_WINDOW_S = 3.0
@@ -423,7 +423,7 @@ def _gates(cfg: dict) -> dict:
         "dominance": float(cfg.get("subject_dominance", DEFAULT_SUBJECT_DOMINANCE)),
         # Defaults to the configured model's own threshold rather than one number
         # for the plugin: buffalo_sc wants 0.35, scrfd25g_edgeface_s 0.55, and
-        # scrfd25g_w600k_r50 0.26 (see FACE_MODELS). An explicit value in config
+        # scrfd25g_w600k_r50 0.24 (see FACE_MODELS). An explicit value in config
         # still wins, so a robot tuned by hand keeps its number across a model
         # switch.
         "match_threshold": float(cfg.get(

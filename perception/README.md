@@ -2315,8 +2315,8 @@ enrols new people from a photo, the live stream, or a batch package.
 
 Three detector+recogniser pairs, selected by `model` on the card (registry:
 `plugins/face_runtime.FACE_MODELS`). **`scrfd25g_w600k_r50` is the default**, at
-`match_threshold` 0.26 with horizontal-flip TTA. An ambiguity guard rejects a
-winner below 0.30 unless it leads the runner-up by 0.04; the guard is disabled
+`match_threshold` 0.24 with horizontal-flip TTA. An ambiguity guard rejects a
+winner below 0.30 unless it leads the runner-up by 0.10; the guard is disabled
 when the roster contains only one person.
 
 `buffalo_sc` — InsightFace's smallest pack that still ships landmarks (alignment
@@ -2398,11 +2398,13 @@ known recall at its own operating point.
 That clean proxy selected 0.32: the R50 pair's genuine-score minimum was 0.359
 (p1 0.391), while the stranger tail left one of 63 strangers above the line and
 impostor FPR was 3.8e-5. The online r3 run exposed what that left on the table:
-27 known faces became unknown against only 3 stranger accepts (9:1). The r5
-hard-case sweep therefore moves the shipped threshold to 0.26 and adds a 0.04
-runner-up guard below 0.30. Matching remains max-over-samples: centroid matching
-lost stranger rejection in the same sweep. The r5 calibration report is a host
-proxy, not an Orin or leaderboard result.
+27 known faces became unknown against only 3 stranger accepts (9:1). r5 moved
+the shipped threshold to 0.26 with a 0.04 runner-up guard below 0.30 for +0.10
+online. The r6 hard-case sweep spends the remaining tail headroom at 0.24 with a
+0.10 guard, which on that proxy drops the lowest-gap stranger accept and loses
+no genuine match. Matching remains max-over-samples: centroid matching lost
+stranger rejection in the same sweep. The r5/r6 calibration reports are host
+proxies, not Orin or leaderboard results.
 
 The latency measurements are x86-64 CPUExecutionProvider with four intra-op
 threads, not Orin results. R50 + flip TTA was 214.5 ms p50 / 273.4 ms p95
@@ -2912,9 +2914,9 @@ smear that never matches anything again. Relax `min_face_px` / `blur_min` if you
 want identities at greater distance.
 
 `match_threshold` defaults to the configured model's value — **0.35** for
-`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`, and **0.26** for
+`buffalo_sc`, **0.55** for `scrfd25g_edgeface_s`, and **0.24** for
 `scrfd25g_w600k_r50`; see § Models for how those were measured and why they differ. The R50
-default also enforces a top1-top2 margin of 0.04 below 0.30 when at least two
+default also enforces a top1-top2 margin of 0.10 below 0.30 when at least two
 people are enrolled. Measured separations on `buffalo_sc`, same
 photo transformed: same face at half resolution **0.983**, same face +35
 brightness **0.979**, a different person **-0.108**. Real same-person /
