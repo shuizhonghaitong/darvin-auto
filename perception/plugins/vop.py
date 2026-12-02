@@ -778,9 +778,35 @@ class VideoObjectPerceptionPlugin:
 
             from plugins.vision_runtime import VisionEngineSession
 
-            engine_path, vocab = self._resolve_engine()
-            log.info(f"[vop] loading engine: {engine_path}")
-            self._model = VisionEngineSession(engine_path)
+            kind, path, vocab = self._resolve_engine()
+            if kind == "onnx":
+                from plugins import vop_light_runtime
+                from plugins.vop_infer_proxy import SharedInference
+
+                onnx_path, names = path, list(vocab)
+
+                def _leader_session():
+                    # Runs only in the elected leader (or the lone local
+                    # instance): file-locked, shared-cache build + one
+                    # resident TensorRT context for the whole box.
+                    engine = vop_light_runtime.ensure_light_engine(onnx_path, names)
+                    log.info(f"[vop] light engine ready: {engine}")
+                    return VisionEngineSession(engine)
+
+                log.info(f"[vop] loading shared inference (light onnx: {path})")
+                try:
+                    self._model = SharedInference(
+                        _leader_session, names,
+                        key=self._light_key(onnx_path))
+                except Exception:
+                    log.error("[vop] light shared-inference path failed; "
+                              "falling back to the reference bundle",
+                              exc_info=True)
+                    path, vocab = self._fetch_reference_bundle()
+                    self._model = VisionEngineSession(path)
+            else:
+                log.info(f"[vop] loading engine: {path}")
+                self._model = VisionEngineSession(path)
             # The engine's own metadata wins over the bundled vocab.json: it was
             # written by the export that baked the classes into the weights, so
             # it cannot be stale or out of order. vocab.json only covers an
@@ -789,49 +815,69 @@ class VideoObjectPerceptionPlugin:
             if not self._vocabulary:
                 log.warning("[vop] engine carries no class names and no vocab.json "
                             "was readable — detections will be labelled by index")
-            log.info(f"[vop] engine loaded: {self._model_name} "
+            role = self._model.role() if hasattr(self._model, "role") else "direct"
+            log.info(f"[vop] engine loaded: {self._model_name} role={role} "
                      f"input={self._model.input_size}, "
                      f"{len(self._vocabulary)} classes")
 
-    def _resolve_engine(self) -> tuple[str, list[str]]:
-        """Return (engine path, frozen vocabulary) for the configured model.
+    def _resolve_engine(self) -> tuple[str, str, list[str]]:
+        """Return (kind, path, frozen vocabulary) for the configured model.
+
+        kind is 'engine' (a ready-to-load .engine — reference bundle or a path
+        given in config) or 'onnx' (the 220-class light model baked into this
+        image; the TensorRT build happens later, inside the shared-inference
+        layer, so a follower instance never pays for it).
 
         A path given in config wins, so a dev box can point at a locally built
-        engine; otherwise the pinned bundle for this machine's TensorRT is
-        fetched. There is no `.pt` fallback: silently dropping back to PyTorch
-        would cost 8x per frame and look like nothing was wrong.
+        engine; otherwise the light path is tried, and only a light path that
+        is outright unusable falls through to the reference bundle. There is
+        no `.pt` fallback: silently dropping back to PyTorch would cost 8x per
+        frame and look like nothing was wrong.
         """
         configured = (self._model_name or "").strip()
         if configured.endswith(".engine") and os.path.isfile(configured):
-            return configured, self._read_vocab(
+            return "engine", configured, self._read_vocab(
                 os.path.join(os.path.dirname(configured), "vocab.json")
             )
 
-        # Light path (Darwin VOP subnet): the 220-class nano engine baked into
+        # Light path (Darwin VOP subnet): the 220-class nano model baked into
         # this image. Runtime-built, static, FP16, workspace-capped — a much
-        # smaller per-instance accelerator context than the reference
-        # open-vocab small engine, with the full competition vocabulary. Any
-        # failure falls through to the reference bundle below, so the light
-        # path can only ever reduce, never remove, capability.
+        # smaller accelerator context than the reference open-vocab small
+        # engine, with the full competition vocabulary. Building the engine is
+        # deferred to plugins/vop_infer_proxy.SharedInference: the box's
+        # elected leader builds once into the shared /dev/shm cache and the
+        # other instances attach to it over a Unix socket without importing
+        # tensorrt at all.
         from plugins.vop_light_runtime import light_path_enabled
         if light_path_enabled():
             from plugins import vop_light_runtime
             onnx = vop_light_runtime.find_onnx()
             names = vop_light_runtime.find_vocab() or self._vocabulary
             if onnx and names:
-                try:
-                    engine = vop_light_runtime.ensure_light_engine(onnx, names)
-                    log.info(f"[vop] light engine ready: {engine} "
-                             f"({len(names)} classes)")
-                    return engine, names
-                except Exception as error:
-                    log.error(f"[vop] light engine path failed: {error}; "
-                              "falling back to the reference bundle",
-                              exc_info=True)
-            elif onnx:
+                log.info(f"[vop] light model selected: {onnx} ({len(names)} classes)")
+                return "onnx", onnx, names
+            if onnx:
                 log.warning("[vop] light ONNX present but no vocabulary "
                             "readable; using reference bundle")
 
+        engine, vocab = self._fetch_reference_bundle()
+        return "engine", engine, vocab
+
+    @staticmethod
+    def _light_key(onnx_path: str) -> str:
+        """Proxy/socket identity for a light ONNX: stable per file content."""
+        import hashlib
+        try:
+            digest = hashlib.sha256()
+            with open(onnx_path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            return f"vop220-{digest.hexdigest()[:12]}"
+        except OSError:
+            return "vop220"
+
+    def _fetch_reference_bundle(self) -> tuple[str, list[str]]:
+        """The upstream pinned prebuilt engine (144-class) + its vocab."""
         from utils.model_downloader import ensure_vop_model
         from utils.model_progress import fetch_status
 

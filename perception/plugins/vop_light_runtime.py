@@ -78,10 +78,20 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+DEFAULT_SHM_CACHE_DIR = "/dev/shm/vop220-cache"
+
+
 def _cache_dir() -> str:
-    """A writable, box-local cache dir; /models when it is the shared mount."""
+    """A writable cache dir, preferring the box-shared /dev/shm.
+
+    The evaluation shell runs the instances with `--ipc=host`, so /dev/shm is
+    the one filesystem all of them share: caching the built engine there means
+    exactly ONE instance pays the TensorRT build and the rest deserialize the
+    same file. /models is per-container in that deployment and stays second.
+    """
     configured = os.environ.get("VOP_ENGINE_CACHE_DIR", "").strip()
-    candidates = [configured, DEFAULT_CACHE_DIR] if configured else [DEFAULT_CACHE_DIR]
+    candidates = ([configured] if configured
+                  else [DEFAULT_SHM_CACHE_DIR, DEFAULT_CACHE_DIR])
     for candidate in candidates:
         if not candidate:
             continue
@@ -96,7 +106,8 @@ def _cache_dir() -> str:
             continue
     fallback = os.path.join(tempfile.gettempdir(), f"vop-engine-cache-{os.getuid()}")
     os.makedirs(fallback, exist_ok=True)
-    log.warning("[vop-light] /models not writable; using private cache %s", fallback)
+    log.warning("[vop-light] no shared or /models cache writable; "
+                "using private cache %s", fallback)
     return fallback
 
 

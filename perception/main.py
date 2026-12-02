@@ -38,6 +38,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import signal
 import threading
 import time
@@ -763,6 +764,12 @@ def _prewarm_vop(bundle, cfg: dict):
 
     def _run():
         try:
+            # The shell starts all instances within ~10 s of each other; a
+            # small stagger spreads the shared engine build / election /
+            # first-download pressure instead of spiking it.
+            stagger_s = float(os.environ.get("VOP_PREWARM_STAGGER_S", "15"))
+            if stagger_s > 0:
+                time.sleep(random.uniform(0.0, stagger_s))
             reply = bundle.dispatch("vop", {"action": "start"})
             log.info(f"[vop] prewarm start dispatched: {reply}")
             state = str((reply or {}).get("state", ""))
@@ -780,13 +787,14 @@ def _prewarm_vop(bundle, cfg: dict):
 
 
 def _lean_mode(cfg: dict) -> bool:
-    """Lean deployment: run vop without the ROS2 runtime.
+    """Lean deployment: vop-only convergence for the Darwin VOP subnet.
 
-    Enabled when the only enabled plugin is vop (the Darwin VOP subnet runs
-    exactly that, recognize-only). In lean mode the rclpy/FastRTPS runtime —
-    a fixed per-instance cost on the shared Orin box that the evaluator never
-    uses — is skipped, camera topics are refused explicitly, and OpenCV stays
-    out of the image hot path. VOP_LEAN=1/0 forces the mode for debugging.
+    Enabled when the only enabled plugin is vop. In lean mode the agent-core
+    registration thread is disabled (no external endpoint may be called at
+    runtime) and the no-OpenCV decode path is the default. The ROS2 runtime
+    is deliberately NOT skipped: the evaluation streams test frames over a
+    ROS topic (VOP_INPUT_TOPIC) into the vop node, so camera topics must keep
+    working. VOP_LEAN=1/0 forces the mode for debugging.
     """
     flag = os.environ.get("VOP_LEAN", "auto").strip().lower()
     if flag in ("1", "true", "on"):
@@ -822,17 +830,18 @@ def main():
     os.environ.setdefault("ROS_LOG_LEVEL", "WARN")
 
     lean = _lean_mode(cfg)
-    executor = None
     if lean:
         os.environ.setdefault("VOP_NO_CV2", "1")
         if not os.environ.get("AGENT_CORE_URL"):
             os.environ["AGENT_CORE_URL"] = "disabled"
-        log.info("lean mode: ROS2 runtime disabled (vop recognize-only)")
-    else:
-        import rclpy
-        import rclpy.executors
-        rclpy.init()
-        executor = rclpy.executors.MultiThreadedExecutor()
+        log.info("lean mode: vop-only convergence (no agent-core registration, "
+                 "no-OpenCV hot path)")
+    # The evaluation streams frames over ROS topics into the vop node, so the
+    # rclpy runtime is always required regardless of lean mode.
+    import rclpy
+    import rclpy.executors
+    rclpy.init()
+    executor = rclpy.executors.MultiThreadedExecutor()
     _bundle  = PerceptionBundle(cfg, executor)
 
     def _spin():

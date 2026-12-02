@@ -149,6 +149,14 @@ ENV AMENT_PREFIX_PATH="/opt/ros/humble/install"
 ENV VOP_NO_CV2=1
 ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
+# No agent-core exists on the evaluation box: the registration thread must
+# stay silent (lean mode defaults it to this when unset).
+ENV AGENT_CORE_URL=disabled
+# Box-shared engine cache (--ipc=host) and single-leader inference proxy:
+# one TensorRT build + one resident context per machine for all instances.
+ENV VOP_ENGINE_CACHE_DIR=/dev/shm/vop220-cache
+ENV VOP_PROXY_SHM_DIR=/dev/shm
+ENV VOP_PREWARM_STAGGER_S=15
 # Concurrency envelope on the shared 8 GB Orin box (T4 resource convergence):
 # one CPU thread for numpy/OpenBLAS per instance, bounded glibc arenas, lazy
 # CUDA module loading (no per-context module scan at import).
