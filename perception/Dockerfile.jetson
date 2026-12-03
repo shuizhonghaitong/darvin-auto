@@ -587,6 +587,18 @@ COPY perception/plugins/   /work/plugins/
 COPY perception/utils/     /work/utils/
 COPY perception/config.yaml /work/config.yaml
 COPY perception/deploy/    /deploy/
+# OCR MCP contract server (perception/server_mcp_ocr.py): serves the judge
+# surface — POST /mcp (MCP JSON-RPC 2.0: initialize / tools/list /
+# tools/call ocr_recognize_by_photo / ocr_recognize_by_url) and GET /ready
+# — on port 80, with the offline-best OCR config (scoremode_all + pt0.3).
+# Models arrive at /models via the deploy volume
+# /opt/embodied/models:/models; the server fail-fast at startup verifies
+# onnxruntime + the .onnx det/rec assets rather than shipping them.
+COPY perception/server_mcp_ocr.py /work/server_mcp_ocr.py
+
+# The deploy volume mounts models here; the server refuses to run without
+# onnx det/rec assets, so pre-create the mount point.
+RUN mkdir -p /models
 
 # ── Thai frontend self-check, on the real interpreter ──────────────────────────
 # Runs the frontend that was just copied in, on the Python this image actually
@@ -707,4 +719,5 @@ CMD ["/bin/bash", "-c", \
      source /ros_ws/install/setup.bash && \
      source /etc/dla-fallback.env && \
      export CUDA_MODULE_LOADING=LAZY OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 MALLOC_ARENA_MAX=2 && \
+     MCP_PORT=80 python3 /work/server_mcp_ocr.py & \
      python3 /work/main.py"]
