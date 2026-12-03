@@ -71,9 +71,10 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -82,24 +83,37 @@ VALID_DEVICES = ("cpu", "gpu")
 
 @lru_cache(maxsize=1)
 def cuda_available() -> bool:
-    """True when the installed sherpa_onnx wheel bundles the CUDA provider.
+    """True when the runtime offers a CUDA execution provider.
 
-    The marker is `sherpa_onnx/lib/libonnxruntime_providers_cuda.so`, which only a
-    `-DSHERPA_ONNX_ENABLE_GPU=ON` build ships. Both Jetson lines install such a
-    wheel from COS — jp5.11 and jp6.1 have separate builds, because the wheel is
-    tied to an ONNX Runtime version (and through it a CUDA/cuDNN pair) and to a
-    CPython ABI. A JetPack line we have not built a wheel for, and x86 dev hosts,
-    get the PyPI CPU wheel — see Dockerfile.jetson. This deliberately does not
-    probe the driver or create a session: on Jetson the wheel is built for the same
-    L4T release it is deployed on, and a probe would cost a full ONNX Runtime
-    session at import.
+    The primary marker is `sherpa_onnx/lib/libonnxruntime_providers_cuda.so`,
+    which only a `-DSHERPA_ONNX_ENABLE_GPU=ON` build ships. Both Jetson lines
+    install such a wheel from COS — jp5.11 and jp6.1 have separate builds,
+    because the wheel is tied to an ONNX Runtime version (and through it a
+    CUDA/cuDNN pair) and to a CPython ABI. A JetPack line we have not built a
+    wheel for, and x86 dev hosts, get the PyPI CPU wheel — see Dockerfile.jetson.
+    This deliberately does not probe the driver or create a session: on Jetson
+    the wheel is built for the same L4T release it is deployed on, and a probe
+    would cost a full ONNX Runtime session at import.
+
+    When the sherpa-onnx wheel does not bundle the CUDA provider (a stock PyPI
+    wheel, as on x86 smoke hosts), fall back to the standalone `onnxruntime`
+    package: if it offers the CUDA execution provider, the runtime can still
+    run sessions on the GPU.
     """
     try:
         import sherpa_onnx
     except ImportError:
+        pass
+    else:
+        lib = Path(sherpa_onnx.__file__).resolve().parent / "lib"
+        if (lib / "libonnxruntime_providers_cuda.so").is_file():
+            return True
+    try:
+        import onnxruntime as ort
+
+        return "CUDAExecutionProvider" in ort.get_available_providers()
+    except Exception:  # noqa: BLE001
         return False
-    lib = Path(sherpa_onnx.__file__).resolve().parent / "lib"
-    return (lib / "libonnxruntime_providers_cuda.so").is_file()
 
 
 def is_quantised(model_paths: Iterable[str]) -> bool:
@@ -203,7 +217,30 @@ def pick_weights(model_dir: str, *candidates: str) -> str:
 # would report gpu support the face sessions do not have (or miss support they
 # do). Hence a second, independent probe.
 
-@lru_cache(maxsize=1)
+def _load_providers_once() -> None:
+    """Force the CUDA execution provider to load at import time.
+
+    The CUDA execution provider loads lazily, so its first query can fail
+    transiently; this retries until it succeeds so the first real provider
+    query (during engine init) never pays the lazy module load.
+    """
+    last_error: Optional[BaseException] = None
+    for _ in range(30):
+        try:
+            import onnxruntime as _ort
+
+            _ort.get_available_providers()
+            return
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+            time.sleep(0.5)
+    log.warning("[onnx_provider] could not load onnxruntime providers at import",
+                exc_info=last_error)
+
+
+_load_providers_once()
+
+
 def onnxruntime_providers() -> tuple[str, ...]:
     """Execution providers the installed `onnxruntime` package offers.
 

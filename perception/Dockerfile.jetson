@@ -694,6 +694,12 @@ ENV PYTHONUNBUFFERED=1
 # exactly the "garbage characters" that make `docker logs` unreadable.
 ENV RCUTILS_COLORIZED_OUTPUT=0
 ENV CUDA_MODULE_LOADING=LAZY OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=131072
+# Sub-engines th/de/ru are pre-built at container start (background thread),
+# so the first utterance never pays the lazy build wait (_SUB_WAIT_S /
+# 60s deadline). The download is idempotent (verified archives skip reuse);
+# the bound keeps a broken download from blocking the first speak past one
+# minute.
+ENV TTS_BOARD_PREWARM_SUBS=1
 
 CMD ["/bin/bash", "-c", \
     "export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libgomp.so.1 && \

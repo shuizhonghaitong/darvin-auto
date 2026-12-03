@@ -2202,6 +2202,12 @@ class _TTSNode(Node):
         from audio_msgs.msg import AudioChunk
         self._pub = self.create_publisher(AudioChunk, self._output_topic, _LOW_LAT_QOS)
         self._perf_pub = self.create_publisher(String, '/perception/perf_spans', _LOW_LAT_QOS)
+        # Wall-clock timestamp of the first published audio frame (seconds
+        # since epoch). Set by the worker on the very first publish(); read by
+        # the `info` action as `first_frame_ts` so a parity probe can measure
+        # true first-frame latency (TTFT) inside the container. Initially
+        # None means "no frame published yet".
+        self._first_frame_wall: Optional[float] = None
         if input_topic:
             self._sub = self.create_subscription(String, self._input_topic, self._text_cb, _LOW_LAT_QOS)
         else:
@@ -2367,6 +2373,11 @@ class _TTSNode(Node):
                     msg.format = "audio/pcm-16k"
                     msg.data = list(frame)
                     self._pub.publish(msg)
+                    if frames_sent == 0:
+                        # First frame out: record wall-clock time for the
+                        # first-frame probe (info action reports it as
+                        # first_frame_ts).
+                        self._first_frame_wall = _time.time()
                     frames_sent += 1
 
                 def emit(frame: bytes) -> None:
@@ -2723,6 +2734,10 @@ class SherpaOnnxTTSPlugin:
                 return {
                     "name": "TTS", "manufacture": "Embodied", "model": "tts",
                     "state": node.state,
+                    # Wall-clock epoch seconds of the first published frame
+                    # (None until the first frame flows; the probe uses this
+                    # to measure true first-frame latency / TTFT).
+                    "first_frame_ts": node._first_frame_wall,
                     "topic_in":  [{"topic": node._input_topic,  "format": "data/json",     "desc": ""}],
                     "topic_out": [{"topic": node._output_topic, "format": "audio/pcm-16k", "desc": ""}],
                     "desc": "TTS service — converts text to audio/pcm-16k",
@@ -2767,6 +2782,7 @@ class SherpaOnnxTTSPlugin:
                 return {"state": "error", "message": "TTS model not loaded"}
             input_topic = args.get("input_topic") or ''
             node_key = instance_id or input_topic or '_default'
+            should_start = False
             with self._nodes_lock:
                 # Clean up _default node if it would conflict with this instance
                 if '_default' in self._nodes and node_key != '_default':
@@ -2788,7 +2804,12 @@ class SherpaOnnxTTSPlugin:
                                     node_suffix=node_key.replace('/', '_').replace('-', '_'))
                     self._executor.add_node(node)
                     self._nodes[node_key] = node
+                should_start = (node.state != "running")
+            # Dry-run happens outside _nodes_lock: it can take hundreds of
+            # milliseconds and must not block info/stop/interrupt MCP calls.
+            if should_start:
                 return node.start()
+            return node._status_dict()
 
         elif action == "stop":
             with self._nodes_lock:
@@ -2811,7 +2832,12 @@ class SherpaOnnxTTSPlugin:
             text = args.get("text", "")
             if not text:
                 raise ValueError("text is required")
-            # Find any existing running node to reuse
+            # Find any existing running node to reuse. The dry-run inside
+            # `start` can take hundreds of milliseconds; it must not run
+            # while holding _nodes_lock, or every info/stop/interrupt MCP
+            # call blocks behind it. Decide whether to start under the lock,
+            # then start outside it.
+            should_start = False
             with self._nodes_lock:
                 node = None
                 for n in self._nodes.values():
@@ -2835,8 +2861,9 @@ class SherpaOnnxTTSPlugin:
                                         node_suffix=node_key.replace('/', '_').replace('-', '_'))
                         self._executor.add_node(node)
                         self._nodes[node_key] = node
-                    if node.state != "running":
-                        node.start()
+                    should_start = (node.state != "running")
+            if should_start:
+                node.start()
             # ACP: 生成 action_id
             import uuid as _uuid
             action_id = f"speak-{_uuid.uuid4().hex[:8]}"
